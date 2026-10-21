@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Agents.Core.Models;
+using Microsoft.Identity.Client;
 using Activity = Microsoft.Agents.Core.Models.Activity;
 
 namespace CopilotStudioA2A.Tests;
@@ -11,6 +12,25 @@ public sealed class AuthenticationFlowTests : IAsyncLifetime
     private readonly BridgeFixture _app = new();
     public Task InitializeAsync() => Task.CompletedTask;
     public Task DisposeAsync() => _app.CleanAsync();
+
+    [Theory]
+    [InlineData("invalid_client", "OBO credential")]
+    [InlineData("invalid_grant", "sign-in")]
+    [InlineData("interaction_required", "sign-in")]
+    [InlineData("consent_required", "consent")]
+    [InlineData("invalid_scope", "Power Platform")]
+    public async Task Token_failures_identify_the_boundary_without_exposing_provider_details(string error, string expected)
+    {
+        _app.Backend.OnStart = _ => throw new MsalServiceException(error, "private-provider-error");
+        using var client = _app.AuthenticatedClient();
+        var response = await ProtocolTests.SendAsync(client, ProtocolTests.Request());
+        Assert.Equal(-32006, response.GetProperty("error").GetProperty("code").GetInt32());
+        Assert.Contains(expected, response.GetProperty("error").GetProperty("message").GetString());
+        Assert.DoesNotContain("private-provider-error", response.ToString());
+        Assert.DoesNotContain(client.DefaultRequestHeaders.Authorization!.Parameter!, response.ToString());
+        Assert.False(response.TryGetProperty("result", out _));
+        Assert.Empty(_app.Backend.Sent);
+    }
 
     private static Activity Challenge(string resource = BridgeFixture.Audience) => new()
     {

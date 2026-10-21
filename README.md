@@ -26,7 +26,7 @@ backend, or anonymous/app-only invocation mode.
 | Continuity | Returned `contextId` maps to a Copilot conversation and is bound to tenant/user and target agent |
 | Persistence | Local SQLite on a persistent volume; **one process/replica**, with an exclusive ownership lock |
 | Duplicate protection | Reusing an accepted `messageId` is rejected within the receipt retention window, including after restart |
-| Modalities | Text only; files, rich cards and structured-data input are rejected rather than silently dropped |
+| Modalities | Text input/output; optional presentation-only Adaptive Card text extraction; files, interactive cards and unsupported rich content fail explicitly |
 | Unsupported | A2A 0.3, tasks, streaming, background execution, push notifications, extended cards and sovereign clouds |
 | SDK maturity | Copilot client is pinned; the standalone A2A .NET package is still a preview dependency |
 
@@ -37,7 +37,8 @@ private topics or agent instructions.
 ## Prerequisites
 
 - A maintained .NET 10 SDK/runtime with current servicing updates.
-- Python 3.9+ for the dependency-free client/tests; Python 3.11+ for optional SDK samples.
+- Python 3.9+ for the dependency-free client/tests; a maintained Python with OpenSSL
+  for optional MSAL browser sign-in; Python 3.11+ for optional SDK samples.
 - A published Standard Harness agent and its environment ID and schema name.
 - An Entra API registration for this adapter, an exposed delegated scope, and
   consent for `CopilotStudio.Copilots.Invoke` on Power Platform API.
@@ -80,10 +81,12 @@ and mount the certificate privately if used. Configure:
 | --- | --- |
 | `CopilotStudio:EnvironmentId` | Published agent's Power Platform environment |
 | `CopilotStudio:SchemaName` | Published agent's schema name |
+| `CopilotStudio:ConnectionUrl` | Optional exact Microsoft 365 Agents SDK channel URL; empty uses SDK endpoint discovery |
 | `CopilotStudio:AzureAd:TenantId` / `ClientId` | Single tenant and adapter API registration |
 | `CopilotStudio:AzureAd:Audience` | Adapter Application ID URI; also supplies the public OAuth scope URI |
 | `CopilotStudio:AzureAd:RequiredScope` | Exposed delegated scope name; default `Agent.Invoke` |
 | `CopilotStudio:SsoConnectionName` | Optional approved bot-level OAuth connection; empty disables token forwarding |
+| `CopilotStudio:RenderAdaptiveCardText` | Opt in to bounded text extraction from presentation-only Adaptive Cards; enabled for the configured agent |
 | `A2A:AgentUrl` | Public HTTPS invocation URL, ending in `/a2a/copilot-studio` |
 | `A2A:AgentName` / `AgentDescription` / `AgentVersion` | Public integration metadata |
 | `A2A:Skills` | Reviewed skill IDs, names, descriptions, tags and examples |
@@ -92,6 +95,15 @@ and mount the certificate privately if used. Configure:
 Only commercial Power Platform endpoints are supported. Configuration is
 validated before listening; incomplete credentials, invalid limits, invalid
 metadata and wrong endpoint paths fail explicitly.
+
+When the published agent supplies a Microsoft 365 Agents SDK channel URL, set
+`CopilotStudio:ConnectionUrl` to that URL to use the official SDK's explicit
+connection mode instead of endpoint discovery. The URL must use HTTPS, match the
+configured commercial-cloud environment and schema, and use the authenticated
+`/copilotstudio/dataverse-backed/authenticated/bots/<schema>/conversations`
+path with `api-version=2022-03-01-preview`. Credentials and delegated OBO remain
+mandatory. There is no automatic discovery-to-channel fallback or invocation retry.
+Changing this URL isolates persisted conversation mappings from the previous target.
 
 ### Bounds
 
@@ -144,6 +156,27 @@ Set `A2A_BEARER_TOKEN` locally to an approved delegated **access token**, not an
 ID token, for `api://<adapter-application-guid>/Agent.Invoke`. Never paste the
 token into chat or commit it.
 
+Alternatively, use browser sign-in with MSAL (authorization code with PKCE):
+
+```sh
+python3 -m venv .venv-login
+.venv-login/bin/python -m pip install -r samples/requirements-login.txt
+.venv-login/bin/python -m samples.a2a_client --login \
+  --tenant-id "<tenant-guid>" --client-id "<approved-public-client-guid>" \
+  --scope "api://<adapter-application-guid>/Agent.Invoke"
+```
+
+The calling app must have the `http://localhost` **Mobile and desktop**
+redirect URI and delegated permission/consent for the adapter scope. Select your
+organizational user account; do not use a service account password or
+client-credentials token. Tokens are held in memory only and never printed or
+saved. `--login` takes precedence over `A2A_BEARER_TOKEN`.
+The equivalent environment settings are `A2A_TENANT_ID`, `A2A_CLIENT_ID` and
+`A2A_SCOPE`. See [authentication](docs/authentication.md#local-testing-with-the-existing-registration)
+for the explicitly approved existing-registration local test.
+
+With a token already supplied in the environment, no MSAL dependency is needed:
+
 ```sh
 python3 -m samples.a2a_client --url http://localhost:5173
 ```
@@ -164,12 +197,31 @@ contexts are invalidated; interrupted in-flight contexts are removed at restart.
 Completed idle contexts survive restart until expiry. Duplicate receipts survive
 restart, but are not an exactly-once execution guarantee or an indefinite history.
 
+### Adaptive Cards and connection consent
+
+With `CopilotStudio:RenderAdaptiveCardText=true`, Adaptive Card 1.x responses
+containing visible `TextBlock` elements, optionally nested inside `Container`,
+`ColumnSet` and `Column`, become ordinary A2A text in card order. Hidden text is
+excluded and the same output-size limit applies. The setting defaults to false
+in code; the provided agent configuration explicitly enables it.
+
+This is not an interactive card renderer. Actions (including `Action.OpenUrlDialog`
+and `Action.Submit`), inputs, authentication and refresh require an interactive
+client and fail explicitly. Images, other unsupported elements, conditional
+fallbacks and empty cards also fail rather than losing content. The bridge never
+clicks links, approves connections or submits card actions on the user's behalf.
+
+The configured Jira/Confluence agent was observed returning an interactive
+connection card after a successful delegated SDK message turn. Complete its
+connection/consent interaction in a supported client as the same organizational user, then
+recheck the A2A path. OBO permission alone does not complete this interaction.
+
 ## Verification
 
 ```sh
 dotnet build copilot-studio-a2a.sln --no-restore -warnaserror
 dotnet test tests/CopilotStudioA2A.Tests/CopilotStudioA2A.Tests.csproj --no-build --no-restore
-python3 -m unittest samples.test_clients
+python3 -m unittest samples.test_clients samples.test_user_login
 dotnet list CopilotStudioA2A.csproj package --vulnerable --include-transitive --no-restore
 ```
 
@@ -177,6 +229,7 @@ The .NET suite uses real ASP.NET authentication with locally signed test tokens,
 real A2A SDK client/server serialization, temporary SQLite databases, and the
 official Copilot SDK against a mocked HTTP/SSE endpoint. No tenant credentials,
 sign-in, model calls or cloud resources are required.
+The optional sign-in unit checks also run offline without MSAL installed.
 
 Optional SDK imports and client construction are checked in a separate CI job
 with networking blocked during the tests. After installing both optional sample
@@ -221,6 +274,9 @@ hashing identifiers is not encryption. Back up/restore the database only with th
 service stopped, and account for the WAL files.
 
 Structured logs omit prompts, responses, bearer tokens and raw upstream errors.
+OBO failures include an allowlisted OAuth error code and Entra correlation ID
+to distinguish bridge credentials, consent and scope problems without exposing
+the provider response. Use that correlation ID in Entra sign-in diagnostics.
 The `CopilotStudioA2A` diagnostic source emits invocation activities, the
 `a2a.invocations` counter and `a2a.duration` histogram tagged by outcome.
 An approved .NET diagnostics/OpenTelemetry collector can subscribe; no telemetry

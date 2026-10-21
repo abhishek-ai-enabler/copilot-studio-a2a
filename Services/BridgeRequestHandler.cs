@@ -81,10 +81,24 @@ public sealed class BridgeRequestHandler(
             logger.LogWarning("A2A invocation exceeded its end-to-end deadline.");
             throw new A2AException("Copilot Studio invocation timed out; execution may have occurred. Do not automatically retry.", A2AErrorCode.InternalError);
         }
-        catch (MsalException)
+        catch (MsalException ex)
         {
-            logger.LogWarning("Delegated Copilot Studio token acquisition failed. Credentials and provider details withheld.");
-            throw new A2AException("Delegated sign-in or consent is required for Copilot Studio invocation.", A2AErrorCode.InvalidAgentResponse);
+            var code = ex.ErrorCode switch
+            {
+                "invalid_client" or "invalid_grant" or "interaction_required" or "consent_required" or
+                "invalid_scope" or "unauthorized_client" => ex.ErrorCode,
+                _ => "other"
+            };
+            var correlation = Guid.TryParse(ex.CorrelationId, out var id) ? id.ToString() : "unavailable";
+            logger.LogWarning("Copilot Studio OBO token acquisition failed ({Code}, correlation {CorrelationId}). Provider details withheld.",
+                code, correlation);
+            var detail = code switch
+            {
+                "invalid_client" => "The bridge OBO credential was rejected. Check the configured client secret or certificate.",
+                "invalid_scope" or "unauthorized_client" => "Check the bridge application's delegated Power Platform CopilotStudio.Copilots.Invoke permission and consent.",
+                _ => "Delegated user sign-in or consent is required for Copilot Studio invocation."
+            };
+            throw new A2AException(detail + " Check service diagnostics; no automatic retry was performed.", A2AErrorCode.InvalidAgentResponse);
         }
         catch (HttpRequestException ex)
         {

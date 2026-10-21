@@ -48,9 +48,13 @@ public sealed class CopilotConversation(BridgeSettings settings, ICopilotTranspo
         var texts = new List<string>();
         foreach (var activity in replies.Where(a => a.Type == "message" && a.From?.Role != "user"))
         {
-            if (activity.Attachments?.Count > 0)
-                throw InvalidResponse("The agent returned rich content; this adapter supports text-only responses.");
             if (!string.IsNullOrWhiteSpace(activity.Text)) texts.Add(activity.Text);
+            foreach (var attachment in activity.Attachments ?? [])
+            {
+                if (!settings.CopilotStudio.RenderAdaptiveCardText || attachment.ContentType != AdaptiveCardText.ContentType)
+                    throw InvalidResponse("The agent returned rich content; this adapter supports text-only responses.");
+                texts.Add(AdaptiveCardText.Render(attachment.Content, settings.Limits.MaxOutputCharacters));
+            }
         }
         if (texts.Count == 0)
             throw InvalidResponse("Copilot Studio returned no text response. The turn was not replayed.");

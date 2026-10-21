@@ -24,7 +24,7 @@ jobs:
       - run: dotnet restore copilot-studio-a2a.sln --locked-mode
       - run: dotnet build copilot-studio-a2a.sln --no-restore -warnaserror
       - run: dotnet test tests/CopilotStudioA2A.Tests/CopilotStudioA2A.Tests.csproj --no-build --no-restore --logger trx
-      - run: python3 -m unittest samples.test_clients
+      - run: python3 -m unittest samples.test_clients samples.test_user_login
       - name: Audit runtime and test dependencies
         shell: bash
         run: |

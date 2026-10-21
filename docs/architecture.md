@@ -26,6 +26,7 @@ flowchart LR
 | [Conversation store](../Services/ConversationStore.cs) | Caller/target isolation, restart-safe mapping, duplicate detection and capacity |
 | [Copilot conversation](../Services/CopilotConversation.cs) | Startup, reply aggregation, optional SSO, content/activity bounds |
 | [Copilot transport](../Services/CopilotTransport.cs) | Request-bound SDK client, MSAL OBO, bounded HTTP responses |
+| [Adaptive Card text](../Services/AdaptiveCardText.cs) | Opt-in bounded presentation-only text extraction; refuses actions, consent, inputs and unsupported content |
 
 The A2A SDK supplies wire models, parsing and serialization. The service implements
 its `IA2ARequestHandler` contract directly: one message operation is supported and
@@ -104,11 +105,16 @@ Copilot Studio and SQLite; this is not an exactly-once execution system.
 ## Content and telemetry
 
 The service is deliberately text-only and non-streaming. The SDK still consumes
-SSE, but each upstream payload is bounded before parsing. Rich response attachments
-are rejected explicitly. OAuth cards are handled only through the approved SSO
-path, never exposed as normal answer text.
+SSE, but each upstream payload is bounded before parsing. With
+`CopilotStudio:RenderAdaptiveCardText` enabled, visible `TextBlock` content in
+presentation-only Adaptive Card 1.x containers/columns is converted into plain
+text under the existing output limit. Other rich content is rejected explicitly.
+Actions, inputs, authentication and refresh are checked before extracting any
+card text, so a connection/consent prompt is never mistaken for a completed
+answer. OAuth cards remain separate and use only the approved SSO path.
 
-Logs include safe failure categories and HTTP status, not prompts, tokens, raw
+Logs include safe failure categories, upstream operation, HTTP status, provider
+error codes and service request IDs, not prompts, tokens, raw
 provider exceptions or response bodies. Diagnostics use `CopilotStudioA2A` with
 invocation count and latency by outcome. A deployment can attach an approved
 collector; this repository does not send telemetry to an external destination.

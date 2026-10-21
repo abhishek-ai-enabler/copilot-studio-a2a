@@ -61,6 +61,7 @@ def main():
             "--mount", "type=volume,src=" + volume + ",dst=/var/lib/copilot-studio-a2a",
             "-e", "CopilotStudio__EnvironmentId=11111111-1111-1111-1111-111111111111",
             "-e", "CopilotStudio__SchemaName=smoke_agent",
+            "-e", "CopilotStudio__ConnectionUrl=",
             "-e", "CopilotStudio__AzureAd__TenantId=22222222-2222-2222-2222-222222222222",
             "-e", "CopilotStudio__AzureAd__ClientId=33333333-3333-3333-3333-333333333333",
             "-e", "CopilotStudio__AzureAd__Audience=api://33333333-3333-3333-3333-333333333333",

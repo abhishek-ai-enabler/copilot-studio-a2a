@@ -79,7 +79,7 @@ We use and recommend the following workflow:
    dotnet restore copilot-studio-a2a.sln --locked-mode
    dotnet build copilot-studio-a2a.sln --no-restore -warnaserror
    dotnet test tests/CopilotStudioA2A.Tests/CopilotStudioA2A.Tests.csproj --no-build --no-restore
-   python3 -m unittest samples.test_clients
+   python3 -m unittest samples.test_clients samples.test_user_login
    ```
    These tests do not authenticate or invoke a tenant agent. Live checks require
    explicit approval. Review the supported [Standard Harness contract](README.md)

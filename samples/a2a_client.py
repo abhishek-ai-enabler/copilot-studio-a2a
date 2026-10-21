@@ -12,8 +12,14 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
+from samples.user_login import LoginError, acquire_user_token
+
 ENDPOINT = "/a2a/copilot-studio"
 MAX_RESPONSE_BYTES = 262144
+
+
+class ClientError(RuntimeError):
+    pass
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -54,7 +60,7 @@ class AgentClient:
         headers = {"Accept": "application/json", "A2A-Version": "1.0"}
         if authenticated:
             if not self._token:
-                raise ValueError("Set A2A_BEARER_TOKEN to a delegated access token for this adapter.")
+                raise ClientError("Set A2A_BEARER_TOKEN to a delegated access token for this adapter, or use --login.")
             headers["Authorization"] = f"Bearer {self._token}"
         data = None if payload is None else json.dumps(payload).encode()
         if data is not None:
@@ -63,10 +69,10 @@ class AgentClient:
         with self._opener.open(request, timeout=70) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
         if len(body) > MAX_RESPONSE_BYTES:
-            raise RuntimeError("Server response exceeds the client byte limit.")
+            raise ClientError("Server response exceeds the client byte limit.")
         result = json.loads(body)
         if not isinstance(result, dict):
-            raise RuntimeError("Expected a JSON object.")
+            raise ClientError("Expected a JSON object.")
         return result
 
     def discover(self) -> dict:
@@ -78,9 +84,9 @@ class AgentClient:
             and interface.get("url") == expected
             for interface in card.get("supportedInterfaces", [])
         ):
-            raise RuntimeError("No matching A2A 1.0 JSON-RPC interface at the configured origin.")
+            raise ClientError("No matching A2A 1.0 JSON-RPC interface at the configured origin.")
         if not card.get("skills") or not card.get("securityRequirements") or not card.get("securitySchemes"):
-            raise RuntimeError("The agent card is missing skills or authentication metadata.")
+            raise ClientError("The agent card is missing skills or authentication metadata.")
         return card
 
     def send(self, text: str, context_id: str | None = None) -> Reply:
@@ -94,9 +100,15 @@ class AgentClient:
             authenticated=True,
         )
         if result.get("id") != rpc_id or result.get("jsonrpc") != "2.0":
-            raise RuntimeError("Response does not match the JSON-RPC request.")
+            raise ClientError("Response does not match the JSON-RPC request.")
         if "error" in result:
-            raise RuntimeError(f"A2A error {result['error'].get('code')}; invocation was not retried.")
+            error = result["error"]
+            code = error.get("code") if isinstance(error, dict) else None
+            if not isinstance(code, int):
+                raise ClientError("Invalid A2A error response; invocation was not retried.")
+            message = error.get("message")
+            detail = "".join(char for char in message[:500] if char.isprintable()) if isinstance(message, str) else "Check bridge diagnostics."
+            raise ClientError(f"A2A error {code}: {detail} Invocation was not retried.")
         response = result.get("result", {}).get("message", {})
         parts = response.get("parts", [])
         if (
@@ -106,7 +118,7 @@ class AgentClient:
             or not parts
             or any(not isinstance(part.get("text"), str) or not part["text"] for part in parts)
         ):
-            raise RuntimeError("Expected an A2A agent message containing text and conversation identity.")
+            raise ClientError("Expected an A2A agent message containing text and conversation identity.")
         return Reply("\n".join(part["text"] for part in parts), response["contextId"], response["messageId"])
 
 
@@ -115,11 +127,19 @@ def main() -> None:
     parser.add_argument("--url", default="http://localhost:5173")
     parser.add_argument("--message", help="Send one message instead of entering interactive mode.")
     parser.add_argument("--context", help="Continue a previously returned context owned by this user.")
+    parser.add_argument("--login", action="store_true", help="Sign in with your user account using browser PKCE; never app-only.")
+    parser.add_argument("--tenant-id", default=os.environ.get("A2A_TENANT_ID", ""))
+    parser.add_argument("--client-id", default=os.environ.get("A2A_CLIENT_ID", ""), help="Approved public-client application ID.")
+    parser.add_argument("--scope", default=os.environ.get("A2A_SCOPE", ""), help="Adapter delegated scope, e.g. api://<adapter-id>/Agent.Invoke.")
     args = parser.parse_args()
     try:
         client = AgentClient(args.url, os.environ.get("A2A_BEARER_TOKEN", ""))
         card = client.discover()
-        print(f"Connected to: {card['name']}")
+        print(f"Discovered: {card['name']} (discovery does not verify agent access)")
+        if args.login:
+            print("Sign in with your organizational user account in the browser. Tokens are kept in memory only.")
+            token = acquire_user_token(args.tenant_id, args.client_id, args.scope)
+            client = AgentClient(args.url, token)
         context = args.context
         while True:
             text = args.message if args.message is not None else input("You (quit to exit): ").strip()
@@ -133,6 +153,9 @@ def main() -> None:
                 return
     except HTTPError as error:
         print(f"HTTP {error.code}; check authentication, limits and service health. No retry performed.", file=sys.stderr)
+        sys.exit(1)
+    except (ClientError, LoginError) as error:
+        print(str(error), file=sys.stderr)
         sys.exit(1)
     except (URLError, ValueError, RuntimeError) as error:
         print(f"Client failed ({type(error).__name__}). Check URL, configuration and the A2A contract. No retry performed.", file=sys.stderr)

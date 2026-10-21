@@ -13,7 +13,8 @@ public sealed class BridgeSettings
     public LimitSettings Limits { get; init; } = new();
 
     public string TargetKey => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-        $"{CopilotStudio.AzureAd.TenantId}/{CopilotStudio.AzureAd.ClientId}/{CopilotStudio.EnvironmentId}/{CopilotStudio.SchemaName}")));
+        $"{CopilotStudio.AzureAd.TenantId}/{CopilotStudio.AzureAd.ClientId}/{CopilotStudio.EnvironmentId}/{CopilotStudio.SchemaName}" +
+        (string.IsNullOrEmpty(CopilotStudio.ConnectionUrl) ? "" : $"/{CopilotStudio.ConnectionUrl}"))));
 
     public void Validate(bool development)
     {
@@ -31,6 +32,20 @@ public sealed class BridgeSettings
             errors.Add("CopilotStudio:EnvironmentId must be a Power Platform environment ID.");
         if (!Regex.IsMatch(CopilotStudio.SchemaName, @"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$"))
             errors.Add("CopilotStudio:SchemaName must be the published Standard Harness agent's schema name.");
+        if (!string.IsNullOrEmpty(CopilotStudio.ConnectionUrl))
+        {
+            var environment = CopilotStudio.EnvironmentId.Replace("-", "").ToLowerInvariant();
+            var host = environment.Length > 2
+                ? $"{environment[..^2]}.{environment[^2..]}.environment.api.powerplatform.com"
+                : "";
+            if (!Uri.TryCreate(CopilotStudio.ConnectionUrl, UriKind.Absolute, out var connection) ||
+                connection.Scheme != "https" || !connection.IsDefaultPort ||
+                !string.IsNullOrEmpty(connection.UserInfo) || !string.IsNullOrEmpty(connection.Fragment) ||
+                !string.Equals(connection.Host, host, StringComparison.OrdinalIgnoreCase) ||
+                connection.AbsolutePath != $"/copilotstudio/dataverse-backed/authenticated/bots/{CopilotStudio.SchemaName}/conversations" ||
+                connection.Query != "?api-version=2022-03-01-preview")
+                errors.Add("CopilotStudio:ConnectionUrl must be the HTTPS Microsoft 365 Agents SDK channel URL for the configured environment and schema, with api-version=2022-03-01-preview.");
+        }
         if (!Uri.TryCreate(A2A.AgentUrl, UriKind.Absolute, out var url) ||
             !string.IsNullOrEmpty(url.UserInfo) || !string.IsNullOrEmpty(url.Query) || !string.IsNullOrEmpty(url.Fragment) ||
             (url.Scheme != "https" && !(development && url.Scheme == "http" && url.IsLoopback)) ||
@@ -59,7 +74,9 @@ public sealed class CopilotSettings
 {
     public string EnvironmentId { get; init; } = "";
     public string SchemaName { get; init; } = "";
+    public string? ConnectionUrl { get; init; }
     public string? SsoConnectionName { get; init; }
+    public bool RenderAdaptiveCardText { get; init; }
     public EntraSettings AzureAd { get; init; } = new();
 }
 

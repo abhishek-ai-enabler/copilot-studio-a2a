@@ -1,4 +1,6 @@
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Agents.CopilotStudio.Client;
 using Microsoft.Agents.CopilotStudio.Client.Discovery;
 using Microsoft.Agents.CopilotStudio.Client.Models;
@@ -66,6 +68,7 @@ public sealed class CopilotTransportFactory(
         {
             EnvironmentId = settings.CopilotStudio.EnvironmentId,
             SchemaName = settings.CopilotStudio.SchemaName,
+            DirectConnectUrl = string.IsNullOrEmpty(settings.CopilotStudio.ConnectionUrl) ? null : settings.CopilotStudio.ConnectionUrl,
             Cloud = PowerPlatformCloud.Prod,
             CopilotAgentType = AgentType.Published
         };
@@ -86,7 +89,7 @@ public sealed class CopilotTransportFactory(
     }
 }
 
-public sealed class CopilotResponseHandler(BridgeSettings settings) : DelegatingHandler
+public sealed class CopilotResponseHandler(BridgeSettings settings, ILogger<CopilotResponseHandler> logger) : DelegatingHandler
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -94,7 +97,31 @@ public sealed class CopilotResponseHandler(BridgeSettings settings) : Delegating
         try
         {
             if (!response.IsSuccessStatusCode)
-                throw new HttpRequestException("Copilot Studio returned an unsuccessful HTTP response.", null, response.StatusCode);
+            {
+                var operation = request.Method == HttpMethod.Get ? "discovery"
+                    : request.RequestUri?.AbsolutePath.EndsWith("/conversations", StringComparison.Ordinal) == true ? "startup" : "turn";
+                var requestId = response.Headers.TryGetValues("x-ms-service-request-id", out var values) &&
+                    Guid.TryParse(values.FirstOrDefault(), out var id) ? id.ToString() : "unavailable";
+                var code = "unavailable";
+                if (response.Content.Headers.ContentType?.MediaType == "application/json")
+                {
+                    await response.Content.LoadIntoBufferAsync(settings.Limits.MaxResponseBytes, cancellationToken);
+                    try
+                    {
+                        using var body = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(cancellationToken),
+                            cancellationToken: cancellationToken);
+                        var error = body.RootElement;
+                        if (error.ValueKind == JsonValueKind.Object && error.TryGetProperty("error", out var nested)) error = nested;
+                        if (error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out var value) &&
+                            value.ValueKind == JsonValueKind.String && value.GetString() is { } text &&
+                            Regex.IsMatch(text, @"^[A-Za-z0-9_.-]{1,100}$")) code = text;
+                    }
+                    catch (JsonException) { code = "invalid_json"; }
+                }
+                logger.LogWarning("Copilot Studio {Operation} failed: HTTP {Status}, code {Code}, request {RequestId}.",
+                    operation, (int)response.StatusCode, code, requestId);
+                throw new HttpRequestException($"Copilot Studio {operation} returned an unsuccessful HTTP response.", null, response.StatusCode);
+            }
             // This adapter advertises non-streaming responses. Buffering caps the entire SSE payload before parsing.
             await response.Content.LoadIntoBufferAsync(settings.Limits.MaxResponseBytes, cancellationToken);
             return response;

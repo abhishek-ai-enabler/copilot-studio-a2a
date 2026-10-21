@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 import unittest
 
-from samples.a2a_client import AgentClient
+from samples.a2a_client import AgentClient, ClientError
 
 
 class ClientTests(unittest.TestCase):
@@ -72,12 +72,12 @@ class ClientTests(unittest.TestCase):
 
     def test_failure_is_not_retried_or_returned_as_text(self):
         self.fail = True
-        with self.assertRaisesRegex(RuntimeError, "A2A error -32603"):
+        with self.assertRaisesRegex(RuntimeError, "A2A error -32603: backend failed"):
             AgentClient(self.url, "offline-placeholder").send("test")
         self.assertEqual(1, len(self.requests))
 
     def test_missing_credentials_fail_before_post(self):
-        with self.assertRaisesRegex(ValueError, "A2A_BEARER_TOKEN"):
+        with self.assertRaisesRegex(ClientError, "A2A_BEARER_TOKEN.*--login"):
             AgentClient(self.url).send("test")
         self.assertEqual([], self.requests)
 
