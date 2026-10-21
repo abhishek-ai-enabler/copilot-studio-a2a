@@ -89,6 +89,36 @@ The source commit above identifies the actual image contents; this publication
 record was added afterward as a documentation-only change. No `latest` tag was
 published. No live agent invocation or tenant OBO/SSO acceptance was performed.
 
+### Updated delegated-auth image: 2026-10-21 13:40 UTC
+
+The updated image was built from clean committed source and pushed through the
+same private registry path. Remote digest and runnable platform were verified.
+
+| Release evidence | Value |
+| --- | --- |
+| Image source commit | `a70e5befa2032837e71c54fbc10bcc2711f5f2d0` |
+| Image tag | `sha-a70e5befa2032837e71c54fbc10bcc2711f5f2d0-20261021133907` |
+| ACR creation time (UTC) | `2026-10-21T13:40:23.1799495Z` |
+| OCI index digest | `sha256:32aa4b4d39e37ffd3763e052a0168b2538bbae2af2a855b45e777da81c5d59d8` |
+| Runnable platform | `linux/amd64` |
+| Runnable manifest digest | `sha256:452832428a70eed511045e6ff1117d9bf1fc9806b780900bf27811d75732744d` |
+| Source verification | Zero-warning build, 90 .NET tests and 8 Python tests passed; no NuGet vulnerabilities reported |
+| Image verification | Docker build checks and actual-image smoke checks passed; updated public `AgentUrl` verified inside the image; no baked-in client secret |
+| Scope | ACR publication only; no GitHub source push, running Container App update, credential/grant changes or network-policy changes |
+
+Pinned image reference:
+
+```text
+<registry>.azurecr.io/copilot-studio-a2a@sha256:32aa4b4d39e37ffd3763e052a0168b2538bbae2af2a855b45e777da81c5d59d8
+```
+
+This publication includes the delegated sign-in diagnostics, bounded
+presentation-card support and configured hosted A2A URL. It does not resolve the
+confirmed Copilot Studio IP-firewall block or certify live agent invocation.
+The separate interactive connection-card requirement may also remain. Temporary
+registry credentials were removed after publication. This release record was
+added after the image source commit; it is not a different runtime image.
+
 **Current agreed scope: ACR packaging only; no new database.** This application
 still requires one process and a private persistent **local** SQLite filesystem.
 Azure Container Apps ephemeral storage loses mappings and duplicate-message
