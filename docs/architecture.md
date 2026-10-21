@@ -1,215 +1,129 @@
-# Architecture
+# Standard Harness adapter architecture
 
-## High-Level Overview
+## Design
 
-```mermaid
-graph LR
-    subgraph Clients
-        ADK["Google ADK<br/>Agent"]
-        SK["Semantic Kernel<br/>Agent"]
-        Other["Other A2A<br/>Clients"]
-    end
-
-    subgraph A2A["Copilot Studio A2A Server"]
-        EP["A2A Endpoint<br/>/a2a/copilot-studio"]
-        Auth["JWT Validation<br/>(Entra ID)"]
-        Bridge["CopilotStudioChatClient<br/>(IChatClient)"]
-        SdkBridge["CopilotStudioSdkChatClient<br/>(IChatClient)"]
-        SSO["SSO Token<br/>Exchange"]
-        OBO["OBO Token<br/>Exchange (MSAL)"]
-    end
-
-    subgraph Microsoft["Microsoft Cloud"]
-        DL["Direct Line API<br/>(Bot Framework)"]
-        CopilotStudioAPI["Copilot Studio<br/>Direct-to-Engine API"]
-        CS["Copilot Studio<br/>Agent"]
-        Graph["Microsoft Graph<br/>& Connectors"]
-    end
-
-    ADK -- "JSON-RPC 2.0<br/>+ Bearer Token" --> EP
-    SK -- "JSON-RPC 2.0<br/>+ Bearer Token" --> EP
-    Other -- "JSON-RPC 2.0<br/>+ Bearer Token" --> EP
-
-    EP --> Auth
-    Auth --> Bridge
-    Auth --> SdkBridge
-    Bridge -- "REST API" --> DL
-    Bridge <-. "OAuthCard<br/>Challenge" .-> SSO
-    SSO -- "signin/tokenExchange" --> DL
-    SdkBridge -- "OBO Exchange" --> OBO
-    OBO -- "SSE API" --> CopilotStudioAPI
-    DL <--> CS
-    CopilotStudioAPI <--> CS
-    CS -- "User's Token" --> Graph
-```
-
-## Direct Line Mode Request Flow
+The service translates a synchronous A2A 1.0 text request into a published
+Copilot Studio Standard Harness conversation. It does not host a model or
+an orchestration framework.
 
 ```mermaid
-sequenceDiagram
-    participant Client as A2A Client
-    participant Server as A2A Server
-    participant DL as Direct Line
-    participant Bot as Copilot Studio
-
-    Client->>Server: POST /a2a/copilot-studio<br/>Authorization: Bearer <token>
-    
-    Note over Server: Validate JWT (Entra ID)
-    
-    Server->>DL: POST /tokens/generate<br/>(no user ID in SSO mode)
-    DL-->>Server: Direct Line token
-    
-    Server->>DL: POST /conversations
-    DL-->>Server: conversationId
-    
-    Server->>DL: POST /activities<br/>{ type: "message", text: "..." }
-    
-    loop Poll for response
-        Server->>DL: GET /activities?watermark=N
-        DL-->>Server: activities[]
-    end
-
-    Bot->>DL: OAuthCard (Sign In topic)
-    DL-->>Server: activity with OAuthCard attachment
-
-    Note over Server: Extract connectionName,<br/>tokenExchangeResource.id
-
-    Server->>DL: POST /activities<br/>{ type: "invoke",<br/>  name: "signin/tokenExchange",<br/>  value: { token: <caller's bearer> } }
-    
-    Note over DL,Bot: Bot Framework validates token<br/>against Token Exchange URL
-
-    Bot->>DL: Authenticated response
-    DL-->>Server: activity with bot reply
-
-    Server-->>Client: JSON-RPC 2.0 response<br/>{ result: { parts: [...] } }
+flowchart LR
+    Client[A2A 1.0 client] --> Auth[Entra JWT and delegated scope validation]
+    Auth --> Limits[Concurrency, rate and body limits]
+    Limits --> Handler[A2A request handler]
+    Handler --> Store[Local SQLite context and receipt store]
+    Handler --> SDK[Official Copilot Studio SDK]
+    SDK --> OBO[MSAL delegated OBO]
+    SDK --> Agent[Published Standard Harness agent]
 ```
 
-## SDK Mode Request Flow
+| Component | Responsibility |
+| --- | --- |
+| [Program](../Program.cs) | DI, authentication/authorization, HTTP bounds, discovery, invocation, health |
+| [Bridge settings](../Services/BridgeSettings.cs) | Validated single-agent commercial-cloud configuration |
+| [Agent card factory](../Services/AgentCardFactory.cs) | A2A 1.0 interfaces, reviewed skills and matching OAuth requirements |
+| [Request handler](../Services/BridgeRequestHandler.cs) | Text contract, invocation deadline, state lifecycle, safe errors and diagnostics |
+| [Conversation store](../Services/ConversationStore.cs) | Caller/target isolation, restart-safe mapping, duplicate detection and capacity |
+| [Copilot conversation](../Services/CopilotConversation.cs) | Startup, reply aggregation, optional SSO, content/activity bounds |
+| [Copilot transport](../Services/CopilotTransport.cs) | Request-bound SDK client, MSAL OBO, bounded HTTP responses |
 
-```mermaid
-sequenceDiagram
-    participant Client as A2A Client
-    participant Server as A2A Server
-    participant MSAL as MSAL (OBO)
-    participant CSAPI as Copilot Studio API
-    participant Bot as Copilot Studio
+The A2A SDK supplies wire models, parsing and serialization. The service implements
+its `IA2ARequestHandler` contract directly: one message operation is supported and
+unsupported operations return explicit protocol errors. This avoids installing
+an unused background task/push-notification pipeline.
 
-    Client->>Server: POST /a2a/copilot-studio<br/>Authorization: Bearer <token>
+## Invocation sequence
 
-    Note over Server: Validate JWT (Entra ID)
+1. Validate token signature, issuer, audience and lifetime. Require tenant, user
+   object ID and the configured delegated scope.
+2. Apply global concurrency and per-user limits; reject excess work before dispatch.
+3. Bound and parse the request with the A2A SDK. Reject unsupported modalities,
+   tasks, extensions, push configuration and incompatible output modes.
+4. Begin one deadline spanning all downstream invocation work.
+5. In a short SQLite transaction, validate the caller-owned context or create one,
+   reject duplicate accepted message IDs, and mark the context busy.
+6. Create a request-bound SDK client. Its token callback acquires a delegated token
+   via MSAL OBO; no token provider is shared across callers.
+7. For a new context, consume startup activities, validate/persist the backend
+   conversation ID and process an approved SSO challenge if present. Do not return
+   a greeting as the answer.
+8. Execute the user message exactly once. Aggregate all supported answer messages.
+   A confirmed exchange during execution can supply the post-auth answer.
+9. Mark the context idle and return `result.message` with the same context ID.
+10. On failure, invalidate the context and retain the accepted-message receipt.
+    Never replay the user message or send an empty-message continuation probe.
 
-    Server->>MSAL: OBO exchange<br/>(caller token → Copilot Studio API token)
-    MSAL-->>Server: API token
+## State and concurrency
 
-    Server->>CSAPI: StartConversationAsync (SSE)
-    CSAPI-->>Server: activities (typing, greeting, OAuthCard)
+SQLite schema version 1 has two tables:
 
-    Note over Server: Detect OAuthCard
+| Table | Stored fields | Purpose |
+| --- | --- | --- |
+| `conversations` | Context ID, caller hash, target hash, backend conversation ID, expiry, busy state | Multi-turn mapping and ownership |
+| `receipts` | Caller hash, target hash, accepted message ID, expiry | Bounded duplicate-submission protection |
 
-    Server->>CSAPI: ExecuteAsync<br/>(signin/tokenExchange)
-    CSAPI-->>Server: invokeResponse +<br/>authenticated greeting
+The caller hash includes tenant and user object ID. The target hash includes
+tenant/application, environment and agent schema. A client cannot select a raw
+Copilot conversation ID or reuse another caller's context.
 
-    Server->>CSAPI: ExecuteAsync<br/>(user message)
-    CSAPI-->>Server: response activities
+An exclusive file lock enforces one process per state directory. Short database
+operations are serialized; network calls do not hold a SQLite transaction.
+Concurrent turns on the same context are rejected explicitly rather than queued.
+Different contexts can execute concurrently up to the configured global limit.
 
-    Server-->>Client: JSON-RPC 2.0 response<br/>{ result: { parts: [...] } }
-```
+Completed contexts survive restart. Busy contexts are removed on restart because
+their last execution outcome is uncertain. Receipts remain until expiry. After
+receipt expiry there is no indefinite deduplication guarantee: clients must never
+automatically replay uncertain agent work.
 
-## Component Details
+The database must be on private local persistent storage. Replicas with separate
+databases, shared network filesystems and automatic horizontal scaling are not
+supported by this lightweight deployment contract.
 
-### A2A Endpoint Layer
+## Failure semantics
 
-The `MapA2A()` extension from `Microsoft.Agents.AI.Hosting.A2A.AspNetCore` handles JSON-RPC 2.0 protocol details natively — parsing requests, routing to the `IChatClient`, and formatting responses. The server adds:
+| Condition | Behaviour |
+| --- | --- |
+| Missing/invalid access token | HTTP 401 |
+| Valid token without required tenant/user/scope | HTTP 403 |
+| In-flight or per-user HTTP capacity exceeded | HTTP 429; request not dispatched |
+| Oversized HTTP body / slow body upload | HTTP 413 / 408 |
+| Invalid text or inaccessible/expired context | JSON-RPC invalid-params error |
+| Duplicate message or busy context | JSON-RPC invalid-request error |
+| Unsupported modality, task or push operation | Appropriate A2A unsupported error |
+| Upstream failure / deadline | Sanitized JSON-RPC error, not `result.message` |
+| Missing, oversized or unsupported agent response | A2A invalid-agent-response error |
+| Unconfirmed/denied SSO | Explicit authentication-related A2A error; no retry |
+| Caller disconnect | Cancellation propagated through SDK/token/state calls |
+| Unavailable SQLite at startup | Startup fails; never serves false readiness |
 
-- **JWT middleware** — validates Entra ID bearer tokens on POST requests when `EnableAuthPassthrough` is enabled
-- **Agent card** — served at `GET /a2a/copilot-studio/v1/card` for A2A agent discovery
+When backend execution may already have happened, the error states that the
+invocation must not be replayed automatically. No atomic transaction spans
+Copilot Studio and SQLite; this is not an exactly-once execution system.
 
-### CopilotStudioChatClient
+## Content and telemetry
 
-The core bridge component implementing `IChatClient`. Responsibilities:
+The service is deliberately text-only and non-streaming. The SDK still consumes
+SSE, but each upstream payload is bounded before parsing. Rich response attachments
+are rejected explicitly. OAuth cards are handled only through the approved SSO
+path, never exposed as normal answer text.
 
-| Method | Purpose |
-|--------|---------|
-| `GetResponseAsync` | Orchestrates the full flow: token → conversation → message → poll → response |
-| `GetTokenAsync` | Exchanges Direct Line secret for a scoped token |
-| `StartConversationAsync` | Opens a new Direct Line conversation |
-| `SendMessageAsync` | Posts a user message as a Direct Line activity |
-| `PollForResponseAsync` | Polls for bot replies, handles OAuthCard interception |
-| `SendTokenExchangeAsync` | Sends `signin/tokenExchange` invoke for SSO |
-| `ExtractOAuthCardInfo` | Parses OAuthCard attachments from bot activities |
-| `ResolveDirectLineUserId` | Derives a stable user ID from JWT claims |
+Logs include safe failure categories and HTTP status, not prompts, tokens, raw
+provider exceptions or response bodies. Diagnostics use `CopilotStudioA2A` with
+invocation count and latency by outcome. A deployment can attach an approved
+collector; this repository does not send telemetry to an external destination.
 
-### CopilotStudioSdkChatClient
+No latency or memory improvement percentage is claimed. Compare adapter-only
+latency, upstream request count and resident memory under equivalent workloads
+before making performance claims. The SDK can perform endpoint discovery in
+addition to conversation execution; count those requests in measurements.
 
-The SDK-based bridge implementing `IChatClient`, using the `Microsoft.Agents.CopilotStudio.Client` package for direct-to-engine communication. Responsibilities:
+## Verification boundaries
 
-| Method | Purpose |
-|--------|---------|
-| `GetResponseAsync` | Orchestrates: OBO token → StartConversation → SSO exchange → Send message → Collect response |
-| `CreateCopilotClientAsync` | Creates a fresh CopilotClient with OBO token provider |
-| `PerformSsoTokenExchangeAsync` | Sends signin/tokenExchange invoke via SDK when OAuthCard detected |
-| `ExtractOAuthCard` | Parses OAuthCard from SDK Activity attachments |
-| `GetCallerBearerToken` | Extracts raw JWT from HTTP Authorization header |
+The offline suite covers real A2A serialization, JWT policies, isolated persistent
+contexts, expiry, duplicate protection, limits, SSO responses, cancellation and the
+official Copilot SDK's discovery/SSE contract using mocked HTTP.
 
-Key differences from Direct Line mode:
-- Uses SSE streaming instead of polling
-- Requires OBO (On Behalf Of) token exchange via MSAL for API authentication
-- Creates a fresh `CopilotClient` per request (the SDK client is stateful)
-- SSO token exchange is sent via `ExecuteAsync` instead of Direct Line REST
-
-### SSO Token Exchange (Direct Line Mode)
-
-When SSO is enabled (Phase 2), the server acts as the "canvas" in Microsoft's SSO pattern:
-
-1. **No trusted user ID** — Direct Line tokens are generated without a `dl_`-prefixed user ID, allowing the bot's Sign In system topic to trigger
-2. **OAuthCard interception** — when the bot sends an OAuthCard with `tokenExchangeResource`, the server intercepts it instead of displaying a sign-in prompt
-3. **Token passthrough** — the caller's original bearer token (audience: `api://<clientId>`) is sent directly via `signin/tokenExchange` — no OBO (On-Behalf-Of) exchange needed since the audience already matches the Token Exchange URL
-4. **Retry detection** — if Direct Line returns `"retry"` in the response, the exchange failed and the bot may fall back to a sign-in prompt
-
-> **Note:** SDK mode uses the same SSO pattern (OAuthCard interception → token exchange) but with different transport — token exchange is sent via the SDK's `ExecuteAsync` method instead of Direct Line REST, and the caller's token is first exchanged for a Copilot Studio API token using MSAL OBO.
-
-## Deployment Architecture
-
-```mermaid
-graph TB
-    subgraph "Client Environment"
-        C1["A2A Client 1"]
-        C2["A2A Client 2"]
-    end
-
-    subgraph "Server Environment"
-        LB["Load Balancer"]
-        S1["A2A Server<br/>Instance 1"]
-        S2["A2A Server<br/>Instance 2"]
-    end
-
-    subgraph "Azure / Microsoft 365"
-        AAD["Entra ID<br/>(Token Validation)"]
-        BF["Bot Framework<br/>(Direct Line)"]
-        CSAPI["Copilot Studio<br/>Direct-to-Engine API"]
-        CPS["Copilot Studio"]
-    end
-
-    C1 --> LB
-    C2 --> LB
-    LB --> S1
-    LB --> S2
-    S1 --> AAD
-    S2 --> AAD
-    S1 -- "Direct Line Mode" --> BF
-    S2 -- "Direct Line Mode" --> BF
-    S1 -. "SDK Mode" .-> CSAPI
-    S2 -. "SDK Mode" .-> CSAPI
-    BF --> CPS
-    CSAPI --> CPS
-```
-
-The server is stateless — each request creates a new conversation (Direct Line conversation or SDK session). This makes horizontal scaling straightforward: deploy multiple instances behind a load balancer with no shared state required.
-
-### Configuration
-
-Secrets are managed via:
-- **Local development**: `dotnet user-secrets`
-- **Production**: Environment variables or a secrets vault (e.g., Azure Key Vault)
-
-See [authentication.md](authentication.md) for the complete setup guide.
+Tenant consent, licensing, published-agent access, actual SSO provider behaviour
+and client-specific OAuth UX remain operator-run acceptance checks. See
+[authentication](authentication.md) and [README](../README.md).

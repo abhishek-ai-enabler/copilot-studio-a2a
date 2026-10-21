@@ -52,6 +52,7 @@ Thumbs.db
 ## Environment / secrets
 .env
 .env.*
+deploy/*.env
 appsettings.*.local.json
 
 ## Python
@@ -61,3 +62,15 @@ __pycache__/
 ## Google ADK
 .adk/
 server.log
+
+## Local conversation state and test output
+data/
+*.db
+*.db-shm
+*.db-wal
+TestResults/
+publish/
+*.pfx
+*.p12
+*.key
+.venv*/

@@ -76,9 +76,14 @@ We use and recommend the following workflow:
 4. Make and commit your changes to your branch.
 5. Build the project and run existing tests to ensure nothing is broken:
    ```bash
-   dotnet build
-   dotnet test  # when tests are available
+   dotnet restore copilot-studio-a2a.sln --locked-mode
+   dotnet build copilot-studio-a2a.sln --no-restore -warnaserror
+   dotnet test tests/CopilotStudioA2A.Tests/CopilotStudioA2A.Tests.csproj --no-build --no-restore
+   python3 -m unittest samples.test_clients
    ```
+   These tests do not authenticate or invoke a tenant agent. Live checks require
+   explicit approval. Review the supported [Standard Harness contract](README.md)
+   before adding capabilities or changing state/authentication behaviour.
 6. Create a PR against the repository's **main** branch.
    - State in the description what issue or improvement your change is addressing.
    - Verify that all Continuous Integration checks are passing.

@@ -1,33 +1,70 @@
-@CopilotStudioA2A_HostAddress = http://localhost:5173
+@baseUrl = http://localhost:5173
+# VS Code REST Client reads the token from the local environment; never save it here.
+@token = {{$processEnv A2A_BEARER_TOKEN}}
 
-### Health check
-GET {{CopilotStudioA2A_HostAddress}}/health
-Accept: application/json
+### Public discovery; does not sign in or invoke an agent
+GET {{baseUrl}}/.well-known/agent-card.json
 
-###
+### Endpoint-relative discovery
+GET {{baseUrl}}/a2a/copilot-studio/.well-known/agent-card.json
 
-### Agent card discovery
-GET {{CopilotStudioA2A_HostAddress}}/a2a/copilot-studio/v1/card
-Accept: application/json
+### Liveness
+GET {{baseUrl}}/health/live
 
-###
+### Readiness (configuration and local state only)
+GET {{baseUrl}}/health/ready
 
-### Send an A2A message
-POST {{CopilotStudioA2A_HostAddress}}/a2a/copilot-studio
+### Unauthenticated invocation must return 401; does not reach Copilot Studio
+POST {{baseUrl}}/a2a/copilot-studio
 Content-Type: application/json
+A2A-Version: 1.0
+
+{"jsonrpc":"2.0","id":"unauthenticated","method":"SendMessage","params":{}}
+
+### Invalid method returns JSON-RPC -32601; does not reach Copilot Studio
+POST {{baseUrl}}/a2a/copilot-studio
+Authorization: Bearer {{token}}
+Content-Type: application/json
+A2A-Version: 1.0
+
+{"jsonrpc":"2.0","id":"invalid-method","method":"unknown","params":{}}
+
+### LIVE INVOCATION: execute only with approval; can consume credits or perform actions
+# @name firstTurn
+POST {{baseUrl}}/a2a/copilot-studio
+Authorization: Bearer {{token}}
+Content-Type: application/json
+A2A-Version: 1.0
 
 {
   "jsonrpc": "2.0",
-  "id": "1",
-  "method": "message/send",
+  "id": "first-turn",
+  "method": "SendMessage",
   "params": {
     "message": {
-      "kind": "message",
-      "messageId": "msg-001",
-      "role": "user",
-      "parts": [{ "kind": "text", "text": "Hello!" }]
+      "role": "ROLE_USER",
+      "messageId": "{{$guid}}",
+      "parts": [{"text": "Describe which requests you support."}]
     }
   }
 }
 
-###
+### LIVE FOLLOW-UP: same delegated caller and context, new message ID
+POST {{baseUrl}}/a2a/copilot-studio
+Authorization: Bearer {{token}}
+Content-Type: application/json
+A2A-Version: 1.0
+
+{
+  "jsonrpc": "2.0",
+  "id": "follow-up",
+  "method": "SendMessage",
+  "params": {
+    "message": {
+      "role": "ROLE_USER",
+      "messageId": "{{$guid}}",
+      "contextId": "{{firstTurn.response.body.$.result.message.contextId}}",
+      "parts": [{"text": "Summarize that in one sentence."}]
+    }
+  }
+}

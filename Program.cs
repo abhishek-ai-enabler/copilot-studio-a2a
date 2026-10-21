@@ -1,105 +1,169 @@
+using System.Security.Claims;
+using System.Threading.RateLimiting;
+using A2A;
 using A2A.AspNetCore;
 using CopilotStudioA2A.Services;
-using Microsoft.Agents.AI.Hosting;
-using Microsoft.Extensions.AI;
-using Microsoft.Identity.Web;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Data.Sqlite;
+using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
-
-builder.Services.AddOpenApi();
-builder.Services.AddSwaggerGen();
-
-// Bind Copilot Studio configuration
-builder.Services.Configure<CopilotStudioOptions>(
-    builder.Configuration.GetSection("CopilotStudio"));
-
-// Required for chat clients to access the authenticated user
+builder.Services.AddSingleton(sp =>
+{
+    var configuration = sp.GetRequiredService<IConfiguration>();
+    foreach (var key in new[] { "ConnectionMode", "EnableAuthPassthrough", "Cloud", "DirectConnectUrl", "DirectLineSecret", "TokenEndpoint" })
+    {
+        if (!string.IsNullOrWhiteSpace(configuration[$"CopilotStudio:{key}"]))
+            throw new InvalidOperationException($"Remove obsolete CopilotStudio:{key}; this adapter is SDK-only, delegated and commercial-cloud only.");
+    }
+    var settings = configuration.Get<BridgeSettings>() ?? new BridgeSettings();
+    settings.Validate(sp.GetRequiredService<IHostEnvironment>().IsDevelopment());
+    return settings;
+});
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpContextAccessor();
+builder.Services.AddProblemDetails();
+builder.Services.AddSingleton<ConversationStore>();
+builder.Services.AddSingleton<IConversationStore>(sp => sp.GetRequiredService<ConversationStore>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ConversationStore>());
+builder.Services.AddSingleton<IDelegatedTokenProvider, DelegatedTokenProvider>();
+builder.Services.AddSingleton<ICopilotTransportFactory, CopilotTransportFactory>();
+builder.Services.AddSingleton<ICopilotConversation, CopilotConversation>();
+builder.Services.AddSingleton<IA2ARequestHandler, BridgeRequestHandler>();
+builder.Services.AddTransient<CopilotResponseHandler>();
+builder.Services.AddHttpClient(CopilotTransportFactory.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+    })
+    .AddHttpMessageHandler<CopilotResponseHandler>()
+    .RemoveAllLoggers();
 
-// Determine connection mode
-var connectionMode = builder.Configuration.GetValue<ConnectionMode>("CopilotStudio:ConnectionMode");
-var authEnabled = builder.Configuration.GetValue<bool>("CopilotStudio:EnableAuthPassthrough");
-
-// SDK mode always requires authentication
-var requireAuth = authEnabled || connectionMode == ConnectionMode.CopilotStudioSdk;
-
-// Configure Entra ID bearer token auth when required
-if (requireAuth)
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer();
+builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme).Configure<BridgeSettings>((options, settings) =>
 {
-    builder.Services.AddMicrosoftIdentityWebApiAuthentication(builder.Configuration, "CopilotStudio:AzureAd");
-    builder.Services.AddAuthorizationBuilder()
-        .AddPolicy("A2AAuth", policy => policy.RequireAuthenticatedUser());
-}
-
-// Register the appropriate chat client based on connection mode
-if (connectionMode == ConnectionMode.CopilotStudioSdk)
+    var auth = settings.CopilotStudio.AzureAd;
+    options.Authority = auth.Authority;
+    options.MapInboundClaims = false;
+    options.IncludeErrorDetails = false;
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = true,
+        ValidateAudience = true,
+        ValidateLifetime = true,
+        ValidateIssuerSigningKey = true,
+        RequireSignedTokens = true,
+        ValidAudiences = [Guid.Parse(auth.ClientId).ToString(), auth.Audience],
+        ClockSkew = TimeSpan.FromMinutes(1)
+    };
+});
+builder.Services.AddAuthorization();
+builder.Services.AddOptions<AuthorizationOptions>().Configure<BridgeSettings>((options, settings) =>
+    options.AddPolicy("A2A", policy => policy.RequireAuthenticatedUser()
+        .RequireAssertion(context => CallerIdentity.IsAuthorized(context.User, settings.CopilotStudio.AzureAd))));
+builder.Services.AddRateLimiter(_ => { });
+builder.Services.AddOptions<RateLimiterOptions>().Configure<BridgeSettings>((options, settings) =>
 {
-    // Register named HttpClient for the Copilot Studio SDK
-    builder.Services.AddHttpClient("copilot-studio-sdk");
-
-    builder.Services.AddSingleton<CopilotStudioSdkChatClient>();
-    builder.Services.AddSingleton<IChatClient>(sp =>
-        sp.GetRequiredService<CopilotStudioSdkChatClient>());
-}
-else
-{
-    // Register the Direct Line chat client that proxies to Copilot Studio
-    builder.Services.AddHttpClient<CopilotStudioChatClient>();
-    builder.Services.AddSingleton<IChatClient>(sp =>
-        sp.GetRequiredService<CopilotStudioChatClient>());
-}
-
-// Register the A2A agent backed by Copilot Studio
-var copilotAgent = builder.AddAIAgent("copilot-studio",
-    instructions: "You are a proxy to a Copilot Studio agent. Forward all user messages and return responses.");
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(_ =>
+        RateLimitPartition.GetConcurrencyLimiter("invocations", _ => new ConcurrencyLimiterOptions
+        {
+            PermitLimit = settings.Limits.ConcurrentRequests,
+            QueueLimit = 0
+        }));
+    options.AddPolicy("per-user", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirstValue("oid") ?? "unauthenticated",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = settings.Limits.RequestsPerMinute,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+            AutoReplenishment = true
+        }));
+    options.OnRejected = async (context, cancellationToken) =>
+    {
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retry))
+            context.HttpContext.Response.Headers.RetryAfter = Math.Ceiling(retry.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        await TypedResults.Problem(statusCode: 429, title: "Invocation capacity exceeded",
+            detail: "This request was not dispatched to Copilot Studio.").ExecuteAsync(context.HttpContext);
+    };
+});
+builder.Services.AddOptions<KestrelServerOptions>().Configure<BridgeSettings>((options, settings) =>
+    options.Limits.MaxRequestBodySize = settings.Limits.MaxRequestBytes);
 
 var app = builder.Build();
-
-app.MapOpenApi();
-app.UseSwagger();
-app.UseSwaggerUI();
-
-if (requireAuth)
+var settings = app.Services.GetRequiredService<BridgeSettings>();
+app.UseExceptionHandler();
+app.UseRouting();
+app.UseAuthentication();
+app.UseAuthorization();
+app.UseRateLimiter();
+app.Use(async (context, next) =>
 {
-    app.UseAuthentication();
-    app.UseAuthorization();
-
-    // Enforce auth on A2A POST requests (JSON-RPC handler).
-    // The agent card (GET) stays public so clients can discover auth requirements.
-    // We use middleware because MapA2A's return value doesn't reliably apply
-    // RequireAuthorization to the internal JSON-RPC POST handler.
-    app.Use(async (context, next) =>
+    if (context.Request.Path == AgentCardFactory.Endpoint && HttpMethods.IsPost(context.Request.Method))
     {
-        if (context.Request.Path.StartsWithSegments("/a2a/copilot-studio")
-            && context.Request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase)
-            && context.User.Identity?.IsAuthenticated != true)
+        var maximum = settings.Limits.MaxRequestBytes;
+        if (context.Request.ContentLength > maximum)
         {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            context.Response.Headers.WWWAuthenticate = "Bearer";
+            await TypedResults.Problem(statusCode: 413, title: "A2A request exceeds the byte limit").ExecuteAsync(context);
             return;
         }
-        await next();
-    });
-}
-
-// Health check
-app.MapGet("/health", () => Results.Ok(new { status = "healthy", mode = connectionMode.ToString() }));
-
-// Expose the Copilot Studio agent via A2A protocol
-app.MapA2A(copilotAgent, path: "/a2a/copilot-studio", agentCard: new()
-{
-    Name = builder.Configuration["A2A:AgentName"] ?? "Copilot Studio Agent",
-    Description = builder.Configuration["A2A:AgentDescription"]
-        ?? "An A2A-compatible agent backed by Microsoft Copilot Studio.",
-    Version = "1.0",
-    Url = builder.Configuration["A2A:AgentUrl"] ?? "http://localhost:5173/a2a/copilot-studio",
-    Capabilities = new A2A.AgentCapabilities
-    {
-        Streaming = false,
-        PushNotifications = false,
-        StateTransitionHistory = false,
-        Extensions = new List<A2A.AgentExtension>()
+        var original = context.Request.Body;
+        using var body = new MemoryStream();
+        var buffer = new byte[Math.Min(maximum + 1, 8192)];
+        using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        readDeadline.CancelAfter(TimeSpan.FromSeconds(settings.Limits.TimeoutSeconds));
+        try
+        {
+            int count;
+            while ((count = await original.ReadAsync(buffer, readDeadline.Token)) != 0)
+            {
+                if (body.Length + count > maximum)
+                {
+                    await TypedResults.Problem(statusCode: 413, title: "A2A request exceeds the byte limit").ExecuteAsync(context);
+                    return;
+                }
+                body.Write(buffer, 0, count);
+            }
+        }
+        catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
+        {
+            await TypedResults.Problem(statusCode: 408, title: "A2A request body timed out").ExecuteAsync(context);
+            return;
+        }
+        body.Position = 0;
+        context.Request.Body = body;
+        try { await next(context); }
+        finally { context.Request.Body = original; }
     }
+    else await next(context);
 });
 
+var card = AgentCardFactory.Create(settings);
+app.MapWellKnownAgentCard(card).DisableRateLimiting();
+app.MapGroup(AgentCardFactory.Endpoint).MapWellKnownAgentCard(card).DisableRateLimiting();
+app.MapA2A(app.Services.GetRequiredService<IA2ARequestHandler>(), AgentCardFactory.Endpoint)
+    .RequireAuthorization("A2A").RequireRateLimiting("per-user");
+app.MapGet("/health/live", () => TypedResults.Ok(new { status = "live" })).DisableRateLimiting();
+app.MapGet("/health/ready", async (IConversationStore store, ILogger<Program> logger, CancellationToken cancellationToken) =>
+{
+    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    deadline.CancelAfter(TimeSpan.FromSeconds(5));
+    try
+    {
+        await store.CheckAsync(deadline.Token);
+        return Results.Ok(new { status = "ready", harness = "standard", protocol = "1.0", state = "single-instance-sqlite" });
+    }
+    catch (Exception ex) when (ex is SqliteException or InvalidOperationException or OperationCanceledException)
+    {
+        logger.LogError("Conversation store readiness failed ({ErrorType}).", ex.GetType().Name);
+        return Results.Problem(statusCode: 503, title: "Conversation store unavailable");
+    }
+}).DisableRateLimiting();
 app.Run();
+
+public partial class Program;

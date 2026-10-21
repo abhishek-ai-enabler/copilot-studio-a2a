@@ -1,0 +1,108 @@
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.Agents.CopilotStudio.Client;
+using Microsoft.Agents.CopilotStudio.Client.Discovery;
+using Microsoft.Agents.CopilotStudio.Client.Models;
+using Microsoft.Agents.Core.Models;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Identity.Client;
+
+namespace CopilotStudioA2A.Services;
+
+public interface ICopilotTransport
+{
+    IAsyncEnumerable<IActivity> StartAsync(CancellationToken cancellationToken);
+    IAsyncEnumerable<IActivity> SendAsync(string conversationId, IActivity activity, CancellationToken cancellationToken);
+}
+
+public interface ICopilotTransportFactory
+{
+    ICopilotTransport Create(CallerIdentity caller, CancellationToken cancellationToken);
+}
+
+public interface IDelegatedTokenProvider
+{
+    Task<string> GetAsync(string scope, CallerIdentity caller, CancellationToken cancellationToken);
+}
+
+public sealed class DelegatedTokenProvider : IDelegatedTokenProvider, IDisposable
+{
+    private readonly IConfidentialClientApplication _application;
+    private readonly X509Certificate2? _certificate;
+
+    public DelegatedTokenProvider(BridgeSettings settings)
+    {
+        var auth = settings.CopilotStudio.AzureAd;
+        var builder = ConfidentialClientApplicationBuilder.Create(auth.ClientId)
+            .WithAuthority(AzureCloudInstance.AzurePublic, auth.TenantId);
+        if (!string.IsNullOrWhiteSpace(auth.CertificatePath))
+        {
+            _certificate = X509CertificateLoader.LoadPkcs12FromFile(auth.CertificatePath, auth.CertificatePassword,
+                X509KeyStorageFlags.EphemeralKeySet);
+            if (!_certificate.HasPrivateKey) throw new InvalidOperationException("OBO certificate must include a private key.");
+            builder.WithCertificate(_certificate);
+        }
+        else builder.WithClientSecret(auth.ClientSecret);
+        _application = builder.Build();
+    }
+
+    public async Task<string> GetAsync(string scope, CallerIdentity caller, CancellationToken cancellationToken)
+    {
+        var result = await _application.AcquireTokenOnBehalfOf([scope], new UserAssertion(caller.AccessToken))
+            .ExecuteAsync(cancellationToken);
+        return result.AccessToken;
+    }
+
+    public void Dispose() => _certificate?.Dispose();
+}
+
+public sealed class CopilotTransportFactory(
+    BridgeSettings settings, IHttpClientFactory httpClients, IDelegatedTokenProvider tokens) : ICopilotTransportFactory
+{
+    public const string HttpClientName = "copilot-studio";
+
+    public ICopilotTransport Create(CallerIdentity caller, CancellationToken cancellationToken)
+    {
+        var connection = new ConnectionSettings
+        {
+            EnvironmentId = settings.CopilotStudio.EnvironmentId,
+            SchemaName = settings.CopilotStudio.SchemaName,
+            Cloud = PowerPlatformCloud.Prod,
+            CopilotAgentType = AgentType.Published
+        };
+        var scope = CopilotClient.ScopeFromSettings(connection);
+        var client = new CopilotClient(connection, httpClients,
+            _ => tokens.GetAsync(scope, caller, cancellationToken),
+            NullLogger.Instance, HttpClientName);
+        return new SdkTransport(client);
+    }
+
+    private sealed class SdkTransport(CopilotClient client) : ICopilotTransport
+    {
+        public IAsyncEnumerable<IActivity> StartAsync(CancellationToken cancellationToken) =>
+            client.StartConversationAsync(new StartRequest { EmitStartConversationEvent = true }, cancellationToken);
+
+        public IAsyncEnumerable<IActivity> SendAsync(string conversationId, IActivity activity, CancellationToken cancellationToken) =>
+            client.ExecuteAsync(conversationId, activity, cancellationToken);
+    }
+}
+
+public sealed class CopilotResponseHandler(BridgeSettings settings) : DelegatingHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var response = await base.SendAsync(request, cancellationToken);
+        try
+        {
+            if (!response.IsSuccessStatusCode)
+                throw new HttpRequestException("Copilot Studio returned an unsuccessful HTTP response.", null, response.StatusCode);
+            // This adapter advertises non-streaming responses. Buffering caps the entire SSE payload before parsing.
+            await response.Content.LoadIntoBufferAsync(settings.Limits.MaxResponseBytes, cancellationToken);
+            return response;
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+}

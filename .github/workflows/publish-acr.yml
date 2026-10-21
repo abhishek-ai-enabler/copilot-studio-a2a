@@ -1,0 +1,96 @@
+name: Publish verified image to ACR
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-acr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: dotnet restore copilot-studio-a2a.sln --locked-mode
+      - run: dotnet build copilot-studio-a2a.sln --no-restore -warnaserror
+      - run: dotnet test tests/CopilotStudioA2A.Tests/CopilotStudioA2A.Tests.csproj --no-build --no-restore
+      - run: python3 -m unittest samples.test_clients
+      - name: Audit dependencies
+        shell: bash
+        run: |
+          dotnet list copilot-studio-a2a.sln package --vulnerable --include-transitive --no-restore --format json > "$RUNNER_TEMP/a2a-audit.json"
+          jq -e '(.projects | length > 0) and ([.projects[].frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?) | .vulnerabilities[]?] | length == 0)' "$RUNNER_TEMP/a2a-audit.json"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: acr-publish
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      ACR_REPOSITORY: ${{ vars.ACR_REPOSITORY }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate publication settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ACR_NAME:?Missing acr-publish variable ACR_NAME}"
+          : "${ACR_REPOSITORY:?Missing acr-publish variable ACR_REPOSITORY}"
+          : "${AZURE_CLIENT_ID:?Missing acr-publish variable AZURE_CLIENT_ID}"
+          : "${AZURE_TENANT_ID:?Missing acr-publish variable AZURE_TENANT_ID}"
+          : "${AZURE_SUBSCRIPTION_ID:?Missing acr-publish variable AZURE_SUBSCRIPTION_ID}"
+          [[ "$ACR_NAME" =~ ^[a-zA-Z0-9]{5,50}$ ]]
+          [[ "$ACR_REPOSITORY" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]]
+      - uses: docker/setup-buildx-action@v3
+      - name: Build Linux AMD64 image
+        shell: bash
+        run: docker buildx build --platform linux/amd64 --pull --load --tag a2a-verified:build .
+      - name: Verify actual image without external networking
+        run: python3 scripts/smoke_container.py --image a2a-verified:build
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: Push the verified image and record its digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          registry=$(az acr show --name "$ACR_NAME" --query loginServer -o tsv)
+          az acr login --name "$ACR_NAME"
+          tag="sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          image="$registry/$ACR_REPOSITORY:$tag"
+          docker tag a2a-verified:build "$image"
+          docker push "$image"
+          digest=$(docker image inspect "$image" --format '{{index .RepoDigests 0}}')
+          {
+            echo "### ACR publication (no runtime deployment)"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Platform: \`linux/amd64\`"
+            echo "- Image: \`$image\`"
+            echo "- Pinned reference: \`$digest\`"
+            echo "- Offline container smoke checks passed. Live OBO remains unverified."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove registry credentials
+        if: always()
+        shell: bash
+        run: rm -f "$HOME/.docker/config.json"

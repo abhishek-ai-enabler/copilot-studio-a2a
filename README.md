@@ -1,514 +1,274 @@
-# Copilot Studio A2A Server
+# Copilot Studio Standard Harness A2A Adapter
 
-Exposes a Microsoft Copilot Studio agent as an [A2A (Agent-to-Agent) protocol](https://github.com/a2aproject/A2A) server using the [Microsoft Agent Framework](https://github.com/microsoft/Agents-for-net).
+A small .NET 10 service exposing a **published Copilot Studio Standard Harness
+agent** through **A2A 1.0 JSON-RPC**. It provides a discoverable agent card,
+delegated Entra user authentication, bounded text-only invocation, and persistent
+multi-turn conversation mapping.
 
-## How It Works
-
-This application acts as a bridge between the A2A protocol and Microsoft Copilot Studio. A2A clients communicate with this server using JSON-RPC 2.0, and the server translates those requests into calls to the Copilot Studio agent using one of two connection modes:
-
-- **Direct Line** (default) — communicates via the Bot Framework Direct Line API
-- **Copilot Studio SDK** — uses the `Microsoft.Agents.CopilotStudio.Client` SDK for direct-to-engine API calls
-
-```
-A2A Client ──JSON-RPC 2.0──▶ This Server ──Direct Line API──▶ Copilot Studio Agent
-                                         ──Copilot Studio SDK──▶
+```text
+A2A client -> ASP.NET Core + A2A SDK -> official Copilot Studio client -> Standard Harness agent
+                    |
+                    +-- local SQLite: caller-bound contexts and duplicate-message receipts
 ```
 
-> 📐 See [docs/architecture.md](docs/architecture.md) for detailed diagrams including the SSO token exchange flow.
+There is no additional model, Agent Framework orchestration layer, Direct Line
+backend, or anonymous/app-only invocation mode.
 
-### Request Flow
+## Supported contract
 
-1. An A2A client sends a JSON-RPC 2.0 `message/send` request to `/a2a/copilot-studio`
-2. The Microsoft Agent Framework (`MapA2A()`) handles JSON-RPC 2.0 natively and routes the request to the configured `IChatClient` implementation:
-   - **Direct Line mode** → **CopilotStudioChatClient** exchanges credentials for a Direct Line token (via secret or regional token endpoint), opens a conversation, sends the message as a Direct Line activity, and polls for the bot's reply
-   - **Copilot Studio SDK mode** → **CopilotStudioSdkChatClient** performs an OBO (On Behalf Of) token exchange using the caller's bearer token, then sends the message directly to the Copilot Studio engine via the SDK
-3. The framework wraps the response into a JSON-RPC 2.0 envelope and returns it to the client
+| Area | Behaviour |
+| --- | --- |
+| Target | One published Standard Harness agent per service configuration |
+| Protocol | A2A 1.0, JSON-RPC `SendMessage`, `ROLE_USER` / `ROLE_AGENT`, text parts |
+| Discovery | `/.well-known/agent-card.json` and `/a2a/copilot-studio/.well-known/agent-card.json` |
+| Invocation | `POST /a2a/copilot-studio`, mandatory delegated Entra user access token |
+| Response | Immediate `result.message`; backend failures are JSON-RPC errors, never successful assistant text |
+| Continuity | Returned `contextId` maps to a Copilot conversation and is bound to tenant/user and target agent |
+| Persistence | Local SQLite on a persistent volume; **one process/replica**, with an exclusive ownership lock |
+| Duplicate protection | Reusing an accepted `messageId` is rejected within the receipt retention window, including after restart |
+| Modalities | Text only; files, rich cards and structured-data input are rejected rather than silently dropped |
+| Unsupported | A2A 0.3, tasks, streaming, background execution, push notifications, extended cards and sovereign clouds |
+| SDK maturity | Copilot client is pinned; the standalone A2A .NET package is still a preview dependency |
 
-### Agent Discovery
-
-Other A2A agents discover this one by calling `GET /a2a/copilot-studio/v1/card`, which returns the agent card containing the agent's name, description, URL, and capabilities.
-
-## Project Structure
-
-```
-├── Program.cs                          # App startup, DI, endpoint mapping, agent card config
-├── Services/
-│   ├── CopilotStudioChatClient.cs      # IChatClient for Direct Line mode
-│   ├── CopilotStudioSdkChatClient.cs   # IChatClient for Copilot Studio SDK mode
-│   └── CopilotStudioOptions.cs         # Strongly-typed configuration (both modes)
-├── docs/
-│   ├── architecture.md                 # Architecture diagrams (Mermaid)
-│   └── authentication.md               # Authentication setup guide (Entra ID / Azure AD)
-├── appsettings.json                    # Default configuration (endpoints, polling, agent card)
-├── appsettings.Development.json        # Development overrides
-├── CopilotStudioA2A.csproj             # .NET 10 project file and NuGet dependencies
-└── samples/
-    └── google_adk_client/              # Google ADK sample client (see below)
-```
+An agent card describes an actual A2A endpoint; it cannot make an SDK or Direct
+Line URL speak A2A. Skills are reviewed configuration, not an automatic export of
+private topics or agent instructions.
 
 ## Prerequisites
 
-- [.NET 10.0 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
-- A published Copilot Studio agent with the **Direct Line** channel enabled (for Direct Line mode) or with the **Copilot Studio SDK** configured (for SDK mode)
+- A maintained .NET 10 SDK/runtime with current servicing updates.
+- Python 3.9+ for the dependency-free client/tests; Python 3.11+ for optional SDK samples.
+- A published Standard Harness agent and its environment ID and schema name.
+- An Entra API registration for this adapter, an exposed delegated scope, and
+  consent for `CopilotStudio.Copilots.Invoke` on Power Platform API.
+- A client capable of acquiring a **user access token for the adapter's API**.
+- A private writable local directory on persistent storage, outside source control.
 
-## Configuration
+The Copilot SDK invocation path requires a delegated user identity. A managed
+identity or client-credentials token at the A2A boundary is not a replacement for
+that user. See [authentication](docs/authentication.md).
 
-### Copilot Studio Credentials
+## Configure
 
-You need either a Direct Line **secret** or a **token endpoint URL** from Copilot Studio. Never commit secrets to source control — use `dotnet user-secrets` for local development and environment variables for production.
+Run commands from this repository directory. Set non-secret agent metadata and
+review the sample skill in [appsettings.json](appsettings.json) for your agent.
+Use user secrets locally; do not put tokens, passwords or certificates in Git.
 
-#### Option A: Direct Line Secret
-
-1. In Copilot Studio → **Settings → Channels → Direct Line**
-2. Copy the **Secret key**
-3. Store it locally:
-
-```bash
-dotnet user-secrets init
-dotnet user-secrets set "CopilotStudio:DirectLineSecret" "YOUR_SECRET_HERE"
-```
-
-#### Option B: Token Endpoint (regional deployments)
-
-If your Copilot Studio agent uses a regional endpoint:
-
-```bash
-dotnet user-secrets set "CopilotStudio:TokenEndpoint" "https://defaultXXXXXX.XX.environment.api.powerplatform.com/powervirtualagents/botsbyschema/{bot-schema}/directline/token?api-version=2022-03-01-preview"
-```
-
-When a token endpoint is configured, it takes priority over the Direct Line secret.
-
-### Connection Mode
-
-The server supports two connection modes, controlled by the `ConnectionMode` setting:
-
-| Mode | Value | Description |
-|------|-------|-------------|
-| **Direct Line** (default) | `DirectLine` | Uses Bot Framework Direct Line API. Requires `DirectLineSecret` or `TokenEndpoint`. |
-| **Copilot Studio SDK** | `CopilotStudioSdk` | Uses the Copilot Studio SDK (direct-to-engine API). Requires `EnvironmentId` + `SchemaName` and authenticated callers. |
-
-#### Copilot Studio SDK Configuration
-
-To use the SDK mode:
-
-1. In Copilot Studio → **Settings → Advanced → Metadata**, note the **Environment ID** and **Schema Name**
-2. In Azure Portal → App registrations → your app → **API permissions**, add the **CopilotStudio.Copilots.Invoke** delegated permission from **Power Platform API** and grant admin consent
-3. Configure the server:
-
-```bash
-dotnet user-secrets set "CopilotStudio:ConnectionMode" "CopilotStudioSdk"
+```sh
 dotnet user-secrets set "CopilotStudio:EnvironmentId" "<environment-id>"
-dotnet user-secrets set "CopilotStudio:SchemaName" "<schema-name>"
-dotnet user-secrets set "CopilotStudio:AzureAd:TenantId" "<tenant-id>"
-dotnet user-secrets set "CopilotStudio:AzureAd:ClientId" "<client-id>"
-dotnet user-secrets set "CopilotStudio:AzureAd:ClientSecret" "<client-secret>"
+dotnet user-secrets set "CopilotStudio:SchemaName" "<published-agent-schema-name>"
+dotnet user-secrets set "CopilotStudio:AzureAd:TenantId" "<tenant-guid>"
+dotnet user-secrets set "CopilotStudio:AzureAd:ClientId" "<adapter-application-guid>"
+dotnet user-secrets set "CopilotStudio:AzureAd:Audience" "api://<adapter-application-guid>"
+dotnet user-secrets set "CopilotStudio:AzureAd:ClientSecret" "<local-development-secret>"
 ```
 
-SDK mode always requires authentication (callers must present a valid bearer token). The server performs an OBO (On Behalf Of) token exchange to obtain a Copilot Studio API token.
+The confidential-client credential is used for OBO, not app-only agent
+invocation. A PFX certificate is supported instead of a client secret:
 
-**Optional settings:**
-
-| Setting | Default | Description |
-|---|---|---|
-| `Cloud` | `Prod` | Power Platform cloud. Use `Gov`, `High`, `DoD`, or `Mooncake` for sovereign clouds. |
-| `DirectConnectUrl` | *(empty)* | Alternative to EnvironmentId + SchemaName for custom endpoints. |
-
-### A2A Agent Card
-
-Customize the agent card metadata in `appsettings.json`. The `AgentUrl` should match the public URL where this server is deployed:
-
-```json
-{
-  "A2A": {
-    "AgentName": "My Copilot Studio Agent",
-    "AgentDescription": "Handles customer support inquiries.",
-    "AgentUrl": "https://your-deployed-url.com/a2a/copilot-studio"
-  }
-}
+```sh
+dotnet user-secrets remove "CopilotStudio:AzureAd:ClientSecret"
+dotnet user-secrets set "CopilotStudio:AzureAd:CertificatePath" "/private/path/obo.pfx"
+dotnet user-secrets set "CopilotStudio:AzureAd:CertificatePassword" "<pfx-password>"
 ```
 
-### Authentication (Optional)
+Configure **exactly one** secret or certificate. For production, use a secret
+provider or protected environment variables (section separators become `__`),
+and mount the certificate privately if used. Configure:
 
-You can protect the A2A endpoints with Microsoft Entra ID (Azure AD) bearer token authentication. When enabled, callers must present a valid token, and the server derives a per-user identity for Direct Line.
+| Setting | Purpose |
+| --- | --- |
+| `CopilotStudio:EnvironmentId` | Published agent's Power Platform environment |
+| `CopilotStudio:SchemaName` | Published agent's schema name |
+| `CopilotStudio:AzureAd:TenantId` / `ClientId` | Single tenant and adapter API registration |
+| `CopilotStudio:AzureAd:Audience` | Adapter Application ID URI; also supplies the public OAuth scope URI |
+| `CopilotStudio:AzureAd:RequiredScope` | Exposed delegated scope name; default `Agent.Invoke` |
+| `CopilotStudio:SsoConnectionName` | Optional approved bot-level OAuth connection; empty disables token forwarding |
+| `A2A:AgentUrl` | Public HTTPS invocation URL, ending in `/a2a/copilot-studio` |
+| `A2A:AgentName` / `AgentDescription` / `AgentVersion` | Public integration metadata |
+| `A2A:Skills` | Reviewed skill IDs, names, descriptions, tags and examples |
+| `State:Directory` | Private local persistent directory; default `data` |
 
-See **[docs/authentication.md](docs/authentication.md)** for the full setup guide.
+Only commercial Power Platform endpoints are supported. Configuration is
+validated before listening; incomplete credentials, invalid limits, invalid
+metadata and wrong endpoint paths fail explicitly.
 
-Quick start:
+### Bounds
 
-```bash
-dotnet user-secrets set "CopilotStudio:EnableAuthPassthrough" "true"
-dotnet user-secrets set "CopilotStudio:AzureAd:TenantId" "<your-tenant-id>"
-dotnet user-secrets set "CopilotStudio:AzureAd:ClientId" "<your-client-id>"
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `Limits:TimeoutSeconds` | 60 | Invocation deadline covering SDK discovery, OBO, startup, SSO, execution and state updates; body upload has its own bounded read deadline |
+| `Limits:MaxRequestBytes` | 65536 | HTTP request body ceiling, including chunked bodies |
+| `Limits:MaxInputCharacters` | 16000 | Combined input text ceiling |
+| `Limits:MaxOutputCharacters` | 64000 | Aggregate activity text / final answer ceiling |
+| `Limits:MaxResponseBytes` | 2097152 | Ceiling per upstream HTTP response, including SSE framing |
+| `Limits:MaxActivities` | 256 | Activity ceiling across startup, answer and SSO for one invocation |
+| `Limits:ConcurrentRequests` | 8 | Global in-flight invocation ceiling; no queue |
+| `Limits:RequestsPerMinute` | 30 | Per-authenticated-user fixed-window limit |
+| `State:IdleMinutes` | 60 | Idle conversation retention |
+| `State:MaxConversations` | 1000 | Maximum stored contexts; active contexts are not evicted |
+| `State:MaxReceipts` | 10000 | Maximum accepted-message receipts |
+
+Receipt retention is idle retention plus the maximum invocation timeout. Expired
+rows are reclaimed when accepting work. Capacity exhaustion is explicit; the
+service does not silently evict active work or replay an invocation.
+
+## Run locally
+
+```sh
+dotnet restore copilot-studio-a2a.sln --locked-mode
+dotnet run --project CopilotStudioA2A.csproj --no-launch-profile -- \
+  --environment Development --urls http://localhost:5173
 ```
 
-### Tuning
+The development settings allow a loopback HTTP card URL. Production requires an
+HTTPS public URL. The listener can sit behind an approved TLS-terminating proxy;
+the configured public URL, not an untrusted forwarded host header, defines the
+card's endpoint.
 
-The following settings in the `CopilotStudio` section of `appsettings.json` control communication behavior:
+| Endpoint | Access | Purpose |
+| --- | --- | --- |
+| `/.well-known/agent-card.json` | Public | A2A 1.0 card with skills and OAuth requirements |
+| `/a2a/copilot-studio/.well-known/agent-card.json` | Public | Same card relative to the agent endpoint |
+| `/a2a/copilot-studio` | Delegated user | A2A JSON-RPC |
+| `/health/live` | Public | Process liveness |
+| `/health/ready` | Public | Validated configuration and SQLite query availability |
 
-| Setting | Default | Description |
-|---|---|---|
-| `ConnectionMode` | `DirectLine` | Connection mode: `DirectLine` or `CopilotStudioSdk` |
-| `DirectLineEndpoint` | `https://directline.botframework.com/v3/directline` | Base URL for the Direct Line API (Direct Line mode only) |
-| `ResponseTimeoutSeconds` | `60` | Maximum seconds to wait for a bot response before timing out (Direct Line mode only) |
-| `PollingIntervalMs` | `500` | Milliseconds between polls to Direct Line for new activities (Direct Line mode only) |
-| `EnvironmentId` | *(empty)* | Power Platform environment ID (SDK mode only) |
-| `SchemaName` | *(empty)* | Copilot Studio agent schema name (SDK mode only) |
-| `Cloud` | `Prod` | Power Platform cloud environment (SDK mode only) |
-| `DirectConnectUrl` | *(empty)* | Custom direct-connect endpoint URL (SDK mode only) |
+Readiness does **not** sign in, consume credits, or certify live Copilot access.
+There is no Swagger endpoint: the A2A card and SDK protocol schemas define this
+service's public contract.
 
-## Running Locally
+## Invoke and continue
 
-```bash
-dotnet restore
-dotnet run
+Set `A2A_BEARER_TOKEN` locally to an approved delegated **access token**, not an
+ID token, for `api://<adapter-application-guid>/Agent.Invoke`. Never paste the
+token into chat or commit it.
+
+```sh
+python3 -m samples.a2a_client --url http://localhost:5173
 ```
 
-By default the app starts on `http://localhost:5173` (configured in `Properties/launchSettings.json`).
+The dependency-free client discovers the card, sends A2A 1.0 requests, and
+reuses the returned context for follow-up turns. Each new turn gets a new
+`messageId`. A one-shot invocation is also available:
 
-### Endpoints
-
-| Endpoint | Method | Description |
-|---|---|---|
-| `/health` | GET | Health check |
-| `/a2a/copilot-studio/v1/card` | GET | A2A Agent Card (discovery) |
-| `/a2a/copilot-studio` | POST | A2A JSON-RPC task endpoint |
-| `/swagger` | GET | Swagger UI |
-
-## Deployment
-
-### Azure App Service
-
-1. Publish the application:
-
-   ```bash
-   dotnet publish -c Release -o ./publish
-   ```
-
-2. Deploy the `./publish` folder to an Azure App Service configured with the **.NET 10** runtime.
-
-3. Set secrets as **Application Settings** (Configuration) in the Azure portal. Use double underscores (`__`) as the section separator:
-
-   ```
-   CopilotStudio__DirectLineSecret = YOUR_SECRET_HERE
-   ```
-
-   Or, if using a token endpoint:
-
-   ```
-   CopilotStudio__TokenEndpoint = https://defaultXXXXXX.XX.environment.api.powerplatform.com/...
-   ```
-
-4. Update the agent card URL to your App Service domain:
-
-   ```
-   A2A__AgentUrl = https://your-app.azurewebsites.net/a2a/copilot-studio
-   ```
-
-### Docker / Container
-
-Build a standard ASP.NET Core container and pass secrets via environment variables:
-
-```bash
-docker build -t copilot-studio-a2a .
-docker run -p 5000:8080 \
-  -e CopilotStudio__DirectLineSecret="YOUR_SECRET" \
-  -e A2A__AgentUrl="https://your-public-url/a2a/copilot-studio" \
-  copilot-studio-a2a
+```sh
+python3 -m samples.a2a_client --message "Describe the requests you support."
 ```
 
-> **Note:** A Dockerfile is not included yet — use the standard [ASP.NET Core container image](https://learn.microsoft.com/en-us/dotnet/core/docker/build-container) as a base.
+See [CopilotStudioA2A.http](CopilotStudioA2A.http) for exact HTTP examples.
 
-### Dev Tunnels / ngrok
+Do not resend an accepted request automatically after timeout, disconnect or
+transport failure. The agent may already have taken action. Failed/uncertain
+contexts are invalidated; interrupted in-flight contexts are removed at restart.
+Completed idle contexts survive restart until expiry. Duplicate receipts survive
+restart, but are not an exactly-once execution guarantee or an indefinite history.
 
-For quick testing without a full deployment, expose your local server publicly:
+## Verification
 
-```bash
-# Using VS Dev Tunnels
-devtunnel host -p 5173
-
-# Using ngrok
-ngrok http 5173
+```sh
+dotnet build copilot-studio-a2a.sln --no-restore -warnaserror
+dotnet test tests/CopilotStudioA2A.Tests/CopilotStudioA2A.Tests.csproj --no-build --no-restore
+python3 -m unittest samples.test_clients
+dotnet list CopilotStudioA2A.csproj package --vulnerable --include-transitive --no-restore
 ```
 
-Then use the generated public URL as your `A2A:AgentUrl`.
+The .NET suite uses real ASP.NET authentication with locally signed test tokens,
+real A2A SDK client/server serialization, temporary SQLite databases, and the
+official Copilot SDK against a mocked HTTP/SSE endpoint. No tenant credentials,
+sign-in, model calls or cloud resources are required.
 
-## Connecting from Copilot Studio
+Optional SDK imports and client construction are checked in a separate CI job
+with networking blocked during the tests. After installing both optional sample
+requirements in a private Python 3.11+ environment, run
+`python3 -m unittest samples.test_optional_clients`.
 
-Once this server is publicly accessible:
+Against an already-running configured service:
 
-1. In Copilot Studio → **Add agent → Connect to external agent → Agent2Agent**
-2. Paste the URL: `https://your-public-url/a2a/copilot-studio`
-3. Copilot Studio will fetch the agent card and begin routing relevant tasks to your agent
-
-## Testing Locally
-
-> **Note:** The examples below assume the Copilot Studio agent being connected to is a **virtual banking agent** that can answer questions about branch hours, account inquiries, transfers, and general banking help. Replace the sample messages with questions relevant to your own agent.
-
-### 1. Verify the Server Starts
-
-```bash
-dotnet run
+```sh
+python3 -m samples.test_server --url http://localhost:5173
 ```
 
-You should see:
+This checks discovery, health and unauthenticated rejection only. An explicit
+`--message` opts into an actual agent invocation and can consume credits or
+perform actions. Live OBO consent and agent-specific SSO must be validated by
+the operator before production rollout.
 
-```
-Now listening on: http://localhost:5173
-Application started. Press Ctrl+C to shut down.
-```
+## Deployment and observability
 
-### 2. Health Check (no credentials needed)
+For container packaging, image verification and ACR publication, follow the
+[ACR deployment runbook](deployment.md). It includes a non-root .NET image,
+runtime settings example and manual GitHub OIDC publication workflow.
+**ACR publication is not runtime deployment.** Container Apps production hosting
+remains blocked until an external durable state store replaces local SQLite;
+no database or Container Apps deployment is introduced by the packaging.
 
-```bash
-curl http://localhost:5173/health
-```
-
-Expected response:
-
-```json
-{ "status": "healthy", "mode": "DirectLine" }
-```
-
-### 3. Agent Card Discovery (no credentials needed)
-
-```bash
-curl http://localhost:5173/a2a/copilot-studio/v1/card
+```sh
+dotnet publish CopilotStudioA2A.csproj -c Release --no-restore -o ./publish
 ```
 
-Expected response — a JSON object containing `name`, `description`, `url`, `capabilities`, and `protocolVersion`.
-
-### 4. Send a Message (requires Direct Line credentials)
-
-The A2A protocol (v0.3.0) uses JSON-RPC 2.0 with the `message/send` method. Each message requires a `kind`, `messageId`, `role`, and `parts` array:
-
-```bash
-curl -X POST http://localhost:5173/a2a/copilot-studio \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "id": "1",
-    "method": "message/send",
-    "params": {
-      "message": {
-        "kind": "message",
-        "messageId": "msg-001",
-        "role": "user",
-        "parts": [{ "kind": "text", "text": "Hello!" }]
-      }
-    }
-  }'
-```
-
-Expected response:
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": "1",
-  "result": {
-    "kind": "message",
-    "role": "agent",
-    "parts": [{ "kind": "text", "text": "Hello, how can I help you today?" }],
-    "messageId": "...",
-    "contextId": "..."
-  }
-}
-```
-
-### Troubleshooting
-
-| Error | Cause | Fix |
-|---|---|---|
-| `Failed to generate Direct Line token` | Missing or invalid Direct Line secret | Verify secret with `dotnet user-secrets list` |
-| `IntegratedAuthenticationNotSupportedInChannel` | Copilot Studio agent uses an incompatible auth provider | Switch to **"Microsoft Entra ID v2 with client secrets"** — see [docs/authentication.md](docs/authentication.md) |
-| `No response from Copilot Studio within 60 seconds` | Bot didn't reply in time | Increase `ResponseTimeoutSeconds` in `appsettings.json`, or check that the agent is published |
-| Bot says "I'll need you to sign in" | SSO not configured or misconfigured | Follow the Phase 2 setup in [docs/authentication.md](docs/authentication.md) |
-
-### PowerShell (Windows)
-
-```powershell
-# Health check
-Invoke-RestMethod http://localhost:5173/health
-
-# Send a message
-$body = @{
-    jsonrpc = "2.0"
-    id = "1"
-    method = "message/send"
-    params = @{
-        message = @{
-            kind = "message"
-            messageId = "msg-001"
-            role = "user"
-            parts = @(@{ kind = "text"; text = "Hello!" })
-        }
-    }
-} | ConvertTo-Json -Depth 5
-
-Invoke-RestMethod -Uri http://localhost:5173/a2a/copilot-studio `
-  -Method Post -ContentType "application/json" -Body $body
-```
-
-## Contributing
-
-This project welcomes contributions and suggestions. Most contributions require you to agree to a
-Contributor License Agreement (CLA) declaring that you have the right to, and actually do, grant us
-the rights to use your contribution. For details, visit [https://cla.opensource.microsoft.com](https://cla.opensource.microsoft.com).
-
-When you submit a pull request, a CLA bot will automatically determine whether you need to provide
-a CLA and decorate the PR appropriately (e.g., status check, comment). Simply follow the instructions
-provided by the bot. You will only need to do this once across all repos using our CLA.
-
-This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
-For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or
-contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
-
-Please see [CONTRIBUTING.md](CONTRIBUTING.md) for detailed contribution guidelines.
-
-## Known Limitations
-
-- The A2A NuGet package (`Microsoft.Agents.AI.Hosting.A2A.AspNetCore`) is a **preview** release — APIs may change in future versions
-- Direct Line does not support true streaming, so the `Streaming` capability is set to `false` in the agent card
-- Each A2A request opens a new Direct Line conversation — there is no conversation persistence across requests
-- The Copilot Studio SDK connection mode requires authenticated callers — anonymous access is not supported in SDK mode
-
-## Sample Clients
-
-### Azure AI Foundry (Portal — No Code)
-
-Connect a Foundry agent to the Copilot Studio A2A server using the built-in A2A tool in the Foundry portal. See [`samples/azure_foundry_portal/README.md`](samples/azure_foundry_portal/README.md) for a step-by-step guide covering connection setup, authentication options (unauthenticated, OAuth identity passthrough), and testing.
-
-### Azure AI Foundry (Python SDK)
-
-A Python script that programmatically creates a Foundry agent with the A2A tool, connects to Copilot Studio, and runs an interactive streaming chat. See [`samples/azure_foundry_sdk/README.md`](samples/azure_foundry_sdk/README.md) for details.
-
-**Quick start:**
-
-```bash
-pip install -r samples/azure_foundry_sdk/requirements.txt
-export FOUNDRY_PROJECT_ENDPOINT="https://<resource>.ai.azure.com/api/projects/<project>"
-python samples/azure_foundry_sdk/client.py
-```
-
-### Google ADK Client (LLM-Orchestrated)
-
-A full Google ADK orchestrator that uses Gemini to decide when to delegate to the Copilot Studio agent. See [`samples/google_adk_client/README.md`](samples/google_adk_client/README.md) for details.
-
-**Prerequisites:**
-
-- Python 3.12+
-- A [Google Cloud project](https://console.cloud.google.com/) with the **Generative Language API** enabled
-- A [Gemini API key](https://aistudio.google.com/apikey) with an active billing account (free tier may work for limited testing)
-
-**Quick start:**
-
-```bash
-# Install dependencies
-pip install "google-adk[a2a]"
-
-# Set your Gemini API key
-# macOS / Linux:
-export GOOGLE_API_KEY=your-gemini-api-key
-# PowerShell:
-$env:GOOGLE_API_KEY = "your-gemini-api-key"
-
-# Start the A2A server (from repo root)
-dotnet run
-
-# In a second terminal, run the ADK client
-cd samples/google_adk_client
-python client.py
-```
-
-The examples assume the Copilot Studio agent is a **virtual banking agent** that can answer questions about branch hours, accounts, and general banking help. The orchestrator (Gemini) analyzes the user's question and delegates banking-related queries to Copilot Studio via the A2A protocol. Non-banking questions are handled directly by Gemini. Adjust the orchestrator instructions and sample queries for your own agent.
-
-### ADK Web UI (Interactive Browser Chat)
-
-The Google ADK includes a built-in web interface for testing agents interactively. This is the easiest way to experiment with different messages:
-
-```bash
-# Set your Gemini API key (if not already set)
-# macOS / Linux:
-export GOOGLE_API_KEY=your-gemini-api-key
-# PowerShell:
-$env:GOOGLE_API_KEY = "your-gemini-api-key"
-
-# Start the A2A server (from repo root)
-dotnet run
-
-# In a second terminal, run the ADK web UI from the samples/ directory
-cd samples
-adk web .
-```
-
-Then open **http://127.0.0.1:8000** in your browser, select **google_adk_client** from the agent dropdown, and start chatting.
-
-> **Important:** Run `adk web .` from the `samples/` directory (the parent of the agent folder), not from inside `google_adk_client/`. ADK discovers agents by scanning subdirectories for `__init__.py` files that export a `root_agent`.
-
-### Direct A2A Client (No LLM Required)
-
-A lightweight client that sends A2A messages directly — no Gemini key or LLM needed. Useful for testing the A2A server in isolation.
-
-```bash
-# Install dependencies
-pip install httpx
-# or: pip install "google-adk[a2a]"  (httpx is included)
-
-# Start the A2A server (from repo root)
-dotnet run
-
-# In a second terminal
-cd samples/google_adk_client
-python direct_client.py
-```
-
-### Automated Test Script
-
-A Python script that hits all server endpoints and reports pass/fail:
-
-```bash
-# Install dependencies
-pip install httpx
-
-# Start the A2A server (from repo root)
-dotnet run
-
-# In a second terminal, run the test suite
-python samples/test_server.py
-```
-
-Options:
-
-| Flag | Description |
-|---|---|
-| `--url URL` | Base URL of the A2A server (default: `http://localhost:5173`) |
-| `--message TEXT` | Custom message to send in the message/send test (default: `Hello!`) |
-| `--skip-send` | Skip the message/send test (if no Direct Line credentials are configured) |
-
-Example with a custom message:
-
-```bash
-python samples/test_server.py --message "what hours are your branches open?"
-```
-
-Example skipping the Direct Line call (tests health + agent card only):
-
-```bash
-python samples/test_server.py --skip-send
-```
-
-## Security
-
-If you believe you have found a security vulnerability, please see [SECURITY.md](SECURITY.md) for responsible disclosure instructions. **Do not report security vulnerabilities through public GitHub issues.**
-
-## Trademarks
-
-This project may contain trademarks or logos for projects, products, or services. Authorized use of Microsoft
-trademarks or logos is subject to and must follow
-[Microsoft's Trademark & Brand Guidelines](https://www.microsoft.com/legal/intellectualproperty/trademarks/usage/general).
-Use of Microsoft trademarks or logos in modified versions of this project must not cause confusion or imply Microsoft sponsorship.
-Any use of third-party trademarks or logos are subject to those third-party's policies.
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).
+Deploy one instance on a supported .NET 10 host with HTTPS ingress and a private
+persistent **local** volume for SQLite. Do not place the database on a network
+share, inside a read-only image, or in a source-sync directory. Unix directories
+must be mode `0700`; on Windows configure a service-account-only ACL. A second
+process using the same state directory fails startup. Independent replicas with
+different directories are not a supported scale-out configuration.
+
+Keep credentials outside the publish directory. SQLite contains context IDs,
+backend conversation IDs, hashed caller IDs, target hashes, receipt IDs and
+expiry/busy state, not access tokens or transcripts. Protect storage and backups;
+hashing identifiers is not encryption. Back up/restore the database only with the
+service stopped, and account for the WAL files.
+
+Structured logs omit prompts, responses, bearer tokens and raw upstream errors.
+The `CopilotStudioA2A` diagnostic source emits invocation activities, the
+`a2a.invocations` counter and `a2a.duration` histogram tagged by outcome.
+An approved .NET diagnostics/OpenTelemetry collector can subscribe; no telemetry
+export destination is configured automatically.
+
+## Migration from 1.x
+
+This is an intentional breaking migration to the approved SDK-only contract.
+
+| Old surface | Replacement |
+| --- | --- |
+| Direct Line and `ConnectionMode` | Official Copilot Studio client only |
+| Optional `EnableAuthPassthrough` | Mandatory delegated authentication and scope enforcement |
+| `Cloud` / custom `DirectConnectUrl` | Commercial cloud SDK discovery from environment/schema |
+| `/v1/card` and A2A 0.3 | Well-known A2A 1.0 card and updated consumers |
+| `message/send`, `kind`, `role: user` | `SendMessage`, presence-based parts, `role: ROLE_USER` |
+| `result.parts` | `result.message.parts` |
+| `/health` | `/health/live` and `/health/ready` |
+| Stateless per-request conversations | Caller-bound SQLite conversation mapping |
+| Google-folder direct client | Dependency-free `python3 -m samples.a2a_client` |
+| Foundry `A2APreviewTool` | `A2ATool` with an A2A 1.0 OAuth identity-passthrough connection |
+
+Remove obsolete settings from user secrets and deployment configuration. Do not
+upgrade consumers separately from the endpoint contract. Start with a reviewed
+sandbox agent, test two turns and its authentication pattern, then switch consumers.
+
+## Further documentation and samples
+
+- [Architecture and failure semantics](docs/architecture.md)
+- [Delegated authentication and optional bot SSO](docs/authentication.md)
+- [ACR packaging and publication](deployment.md)
+- [Foundry portal](samples/azure_foundry_portal/README.md)
+- [Foundry Python SDK](samples/azure_foundry_sdk/README.md)
+- [Optional Google ADK client](samples/google_adk_client/README.md)
+- [Roadmap and explicit boundaries](TODO.md)
+- [Contributing](CONTRIBUTING.md), [support](SUPPORT.md), [security reporting](SECURITY.md)
+
+## References
+
+- [Microsoft: standard-harness SDK integration](https://learn.microsoft.com/microsoft-copilot-studio/publication-integrate-web-or-native-app-m365-agents-sdk)
+- [Official Copilot Studio client sample](https://github.com/microsoft/Agents/tree/main/samples/dotnet/copilotstudio-client)
+- [A2A 1.0 specification](https://a2a-protocol.org/latest/specification/)
+- [Standalone A2A .NET SDK](https://github.com/a2aproject/a2a-dotnet)
+- [Foundry A2A protocol support](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/agent-to-agent)
+
+## License and trademarks
+
+Licensed under the [MIT License](LICENSE). Contributions follow the
+[Code of Conduct](CODE_OF_CONDUCT.md). Microsoft and third-party trademarks
+remain subject to their owners' policies; this adapter does not imply vendor
+certification or sponsorship.

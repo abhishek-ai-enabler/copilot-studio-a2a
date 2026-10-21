@@ -1,0 +1,10 @@
+# Only runtime sources and locked dependency manifests may enter the build.
+**
+!Dockerfile
+!.dockerignore
+!CopilotStudioA2A.csproj
+!packages.lock.json
+!Program.cs
+!appsettings.json
+!Services/
+!Services/*.cs

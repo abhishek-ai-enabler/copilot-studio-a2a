@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Target published Copilot Studio **Standard Harness** agents with delegated SDK
+  invocation only; remove Direct Line and the generic Agent Framework wrapper.
+- Move to A2A 1.0 JSON-RPC, well-known discovery and the `result.message` envelope.
+  Remove the 0.3/custom-card routes and migrate included consumers.
+- Require delegated tenant/user/scope authorization for all invocations.
+- Replace per-request conversations with single-instance local SQLite persistence.
+
+### Added
+
+- Reviewed agent skills, OAuth metadata, certificate-or-secret OBO credentials.
+- Caller/target-bound contexts, expiry, bounded receipts and interrupted-turn recovery.
+- Explicit backend/SSO errors, complete text responses, deadlines and cancellation.
+- Request/response/activity bounds, concurrency/rate limits, health and diagnostic instruments.
+- Offline protocol, authentication, SQLite, official SDK and Python client tests.
+- Locked dependencies, CI build/test/audit, updated operational and authentication guides.
+
 ## [1.1.0] - 2026-04-21
 
 ### Added

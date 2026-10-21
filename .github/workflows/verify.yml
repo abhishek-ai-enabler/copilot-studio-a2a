@@ -1,0 +1,61 @@
+name: Verify Standard Harness adapter
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: dotnet restore copilot-studio-a2a.sln --locked-mode
+      - run: dotnet build copilot-studio-a2a.sln --no-restore -warnaserror
+      - run: dotnet test tests/CopilotStudioA2A.Tests/CopilotStudioA2A.Tests.csproj --no-build --no-restore --logger trx
+      - run: python3 -m unittest samples.test_clients
+      - name: Audit runtime and test dependencies
+        shell: bash
+        run: |
+          dotnet list copilot-studio-a2a.sln package --vulnerable --include-transitive --no-restore --format json > "$RUNNER_TEMP/a2a-audit.json"
+          jq -e '(.projects | length > 0) and ([.projects[].frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?) | .vulnerabilities[]?] | length == 0)' "$RUNNER_TEMP/a2a-audit.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-test-results
+          path: tests/CopilotStudioA2A.Tests/TestResults/*.trx
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: docker/setup-buildx-action@v3
+      - run: docker buildx build --check --platform linux/amd64 .
+      - run: docker buildx build --platform linux/amd64 --load --tag a2a-verified:ci .
+      - run: python3 scripts/smoke_container.py --image a2a-verified:ci
+
+  optional-clients:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: 'samples/**/requirements.txt'
+      - run: pip install -r samples/google_adk_client/requirements.txt -r samples/azure_foundry_sdk/requirements.txt
+      - run: python3 -m unittest samples.test_optional_clients
