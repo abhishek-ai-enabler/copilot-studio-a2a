@@ -34,11 +34,12 @@ registry. These values were checked using read-only Azure CLI queries on
 | Private endpoint connections | Approved: `<acr-private-endpoint>` |
 | DNS from the current workstation | Resolves privately to `<private-ip-2>` |
 | Registry HTTPS reachability | `/v2/` returns the expected unauthenticated HTTP `401` |
+| Regional image-data endpoint | `<registry>.swedencentral.data.azurecr.io`, privately resolved to `<private-ip-1>` |
 | Source publication decision | Operator authorized committing the intended changes after validation, then publishing that commit; no working-tree snapshot publication |
 
-**The private endpoint and registry HTTPS preflight now pass.** Authenticated
-push authorization and image-data endpoint access still need to be verified
-during publication. Source validation and a clean commit remain release gates.
+**Private connectivity and authenticated image publication are verified** by the
+release recorded below. For future releases, source validation, a clean commit,
+private connectivity and push authorization remain release gates.
 Do not enable public access, registry admin credentials, or firewall exceptions
 as a workaround.
 
@@ -51,8 +52,42 @@ that will perform the push. Confirm registry-scoped push authorization separatel
 Follow the sibling project's **process**, not its historical workarounds:
 approved identity -> private connectivity -> clean committed source -> AMD64
 build -> offline image validation -> unique image tag -> push -> digest/platform
-verification. No changes to either registry, role assignments, networking, or
-running Container Apps were performed while recording this target.
+verification. No registry configuration, role assignments, networking, or running
+Container Apps settings were changed; publication added only the new application
+image.
+
+### Successful ACR publication: 2026-10-21
+
+The image was built from a clean committed tree, tested locally, and pushed from
+the workstation through the registry's private endpoint. The tag was read back
+from ACR, and the remote OCI index was inspected to verify its runnable platform.
+
+| Release evidence | Value |
+| --- | --- |
+| Image source commit | `efb31976e942d62eb9069856e3cd994d1e3f2ac1` |
+| Image tag | `sha-efb31976e942d62eb9069856e3cd994d1e3f2ac1-20261021065452` |
+| ACR creation time (UTC) | `2026-10-21T06:56:36.216698Z` |
+| OCI index digest | `sha256:5b1057e4fd57e8da34b0f96dec55d90ee93aa4a4e8134fa36102981e60820e01` |
+| Runnable platform | `linux/amd64` |
+| Runnable manifest digest | `sha256:942088d129a593326c63631f1291c3c50beab2fa44e5c367c3bfe1afef24f3fb` |
+| Source checks | Build: zero warnings/errors; 53 .NET tests and 4 dependency-free Python tests passed |
+| Dependency audit | No vulnerable application/test NuGet packages reported by the configured source |
+| Packaging checks | BuildKit checks and both workflow lint checks passed |
+| Actual-image checks | Non-root UID, health, both card routes, HTTP 401 enforcement, private SQLite permissions and state-volume persistence across container replacement passed |
+| Authentication | Current Azure CLI identity; temporary isolated Docker credential directory, removed after publication |
+| GitHub / runtime deployment | Not performed; GitHub private runner setup and runtime hosting remain separate |
+
+Pinned image reference:
+
+```text
+<registry>.azurecr.io/copilot-studio-a2a@sha256:5b1057e4fd57e8da34b0f96dec55d90ee93aa4a4e8134fa36102981e60820e01
+```
+
+The OCI index also contains a BuildKit attestation manifest marked
+`unknown/unknown`; it is provenance metadata, not an additional runnable image.
+The source commit above identifies the actual image contents; this publication
+record was added afterward as a documentation-only change. No `latest` tag was
+published. No live agent invocation or tenant OBO/SSO acceptance was performed.
 
 **Current agreed scope: ACR packaging only; no new database.** This application
 still requires one process and a private persistent **local** SQLite filesystem.
