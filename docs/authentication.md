@@ -145,7 +145,7 @@ card extraction does not make an interactive card safe to flatten into an answer
 | HTTP 401 | Token signature/issuer, expiry, correct adapter audience and use of an access token |
 | HTTP 403 | Correct tenant, user object ID and delegated `Agent.Invoke` scope |
 | Local client asks for `A2A_BEARER_TOKEN` | Supply an adapter user token or run the optional `--login` flow; discovery alone never signs in |
-| OBO `invalid_client` | Bridge client secret/certificate and its expiry; not the user's `Agent.Invoke` grant |
+| OBO `invalid_client` | Bridge client secret **value**, not its secret ID, or certificate and expiry; verify the runtime secret binding and restart the active Container Apps revision after an approved secret update. This is not the user's `Agent.Invoke` grant |
 | OBO `invalid_scope` / `unauthorized_client` | Bridge's delegated Power Platform permission and consent; consult the logged Entra correlation ID |
 | Delegated sign-in/consent error | Calling-client consent, adapter's Power Platform delegated permission and published-agent access |
 | Agent sign-in / SSO error | Exact connection name/resource, valid exchange ID, and real provider acknowledgement |
@@ -158,6 +158,29 @@ card extraction does not make an interactive card safe to flatten into an answer
 Live acceptance must include the actual published agent's authentication setup,
 two conversation turns and a denied-access case. Offline tests verify protocol
 and enforcement mechanics, not tenant permissions or upstream feature rollout.
+
+### Validate the confidential credential separately
+
+Successful browser/PKCE acquisition of an incoming `Agent.Invoke` user token
+does not validate the bridge's confidential OBO credential. Likewise, enabled
+permissions, consent and unexpired registered-secret metadata do not prove that
+the deployed secret contains a valid value. Correlate the bridge's sanitized
+MSAL error and Entra correlation ID; never log tokens or raw provider errors.
+
+A token-only delegated OBO exchange with the existing approved credential and
+actual user can validate confidential authentication without sending an agent
+prompt. It does not validate the deployed secret unless that runtime is tested,
+nor does it certify agent access, user connections or useful agent responses.
+
+For an authorized Azure Container Apps repair, keep
+`CopilotStudio__AzureAd__ClientSecret` bound to the existing protected secret.
+Supply the approved credential through the secret-management mechanism without
+putting its value in command-line arguments, tracked files or logs. Restart the
+active revision after updating the secret: already-running environment variables
+and the constructed MSAL confidential client do not refresh automatically.
+Then verify a fresh healthy replica and, with separate operator approval, a
+single live request. Do not automatically replay prior work or add permissions
+as a credential-rejection workaround.
 
 ### Live observations on 2026-10-21
 
@@ -203,11 +226,83 @@ were not established. Changing egress or policy propagation are hypotheses,
 not verified explanations. Do not attribute every historical 403 to the
 firewall without the corresponding provider evidence.
 
-End-to-end two-turn A2A acceptance remains unconfirmed until the user's required
-interaction is completed and the upstream 403 is resolved or explained. No
-tenant-wide consent, agent security, or connector authentication settings were
-changed. Do not interpret successful card discovery, or a flattened connection
-prompt, as a successful agent answer.
+These are historical, request-specific observations, not a claim that every
+later local request remains blocked. No tenant-wide consent, agent security or
+connector authentication settings were changed by those diagnostics. Do not
+interpret successful card discovery, or a flattened connection prompt, as a
+successful agent answer.
+
+### Local transport-level completion at 18:13 UTC
+
+A separately approved local test on 2026-10-21 used the existing SPN, protected
+.NET user-secrets credential and expected organizational account. The current source built
+with zero warnings/errors. A temporary loopback server used isolated private
+SQLite state and an environment-only local AgentUrl override; hosted settings
+were not modified. Exact health/discovery checks passed and anonymous POST
+returned HTTP 401.
+
+One fresh delegated request completed at `18:13:43 UTC` in `2.113` seconds with
+a valid A2A agent text message and conversation/message identity. No OBO or
+upstream HTTP rejection occurred on that completed request. The server was
+stopped and temporary state removed afterward; no retry or response-content
+persistence was performed.
+
+This verifies a local transport-level text response, not the tested user's
+bot-level authorization or the cause of the earlier IP-firewall failure.
+No firewall,
+credential, grant or cloud configuration was changed during this local test.
+The short reply did not mention Jira/Confluence; useful capabilities answers,
+business operations, other users, two-turn behavior and native-connector
+acceptance remain outside this single-request verification.
+
+### Bot-access denial found in the follow-up at 18:20 UTC
+
+A later capabilities question exposed an important acceptance gap. Local
+conversation startup returned HTTP 403, service request
+`<correlation-id>`, before the question turn was dispatched.
+The specific cause of this new 403 was not established.
+
+The question was then delivered once through the deployed bridge. Its A2A text
+reply explicitly denied the tested organizational admin account access to the bot. The SPN's
+delegated scopes and working OBO credential do not grant an arbitrary user
+permission to talk to the published agent. Confirm the intended actual user and
+inspect the agent's published access/sharing and applicable user/group settings;
+do not rotate the SPN credential or add app-only permissions as a workaround.
+
+Earlier 61-character replies were checked for protocol shape, not meaningful
+content, so those checks must not be used as evidence of authorized bot access.
+An HTTP/JSON-RPC success containing a bot-access denial fails functional
+acceptance. Inspect the actual answer in the approved interactive client without
+adding response logging to the service. Retest with the intended authorized user
+before claiming the connected agent works. No access grants were changed.
+
+### Intended regular organizational user retest at 18:25 UTC
+
+The operator explicitly selected `<operator-upn>` as the intended agent
+user. The same existing SPN issued its incoming delegated token, and the account/
+tenant were verified before one fresh capabilities request to the deployed bridge.
+This request did not return the admin account's bot-access-denied text. Instead,
+the text-only bridge classified a returned Adaptive Card as interactive and
+rejected it with A2A `-32006`; no capabilities answer was delivered.
+
+No card action was submitted and no credential, sharing, permission or deployment
+setting was changed. The error is generated by the bridge's
+[card guard](../Services/AdaptiveCardText.cs), not a specific Entra rejection.
+It rejects any nonempty actions collection, `Action.*` (including an optional
+`Action.OpenUrl`), `Input.*`, or non-null action/authentication/refresh elements.
+Consequently this error alone does not prove a missing connection, required
+sign-in, consent or bot permission. An ordinary answer with optional buttons
+also crosses the adapter's conservative presentation-only boundary.
+
+The exact card was not captured. Inspect it in a supported interactive client
+as the same regular organizational user before choosing a fix; do not guess an SSO connection
+name or add permissions from this generic error. Complete an actual connection/
+consent/sign-in prompt if one is present. If the response is just an ordinary
+rich answer, use agent output compatible with the text-only contract or review
+explicit interactive-client support without automatically approving actions.
+A conversation-specific form may not be resolved by completing a different
+conversation. Full capabilities-answer acceptance remains blocked, not passed
+merely because authentication or the transport succeeded.
 
 ## References
 

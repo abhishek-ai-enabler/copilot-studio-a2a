@@ -119,7 +119,52 @@ The separate interactive connection-card requirement may also remain. Temporary
 registry credentials were removed after publication. This release record was
 added after the image source commit; it is not a different runtime image.
 
-**Current agreed scope: ACR packaging only; no new database.** This application
+### Verified development deployment: 2026-10-21 14:20 UTC
+
+After publication, the operator approved updating the existing development
+Container App, correcting its ingress/probes, keeping one replica running and
+accepting possible loss of ephemeral SQLite state. This is a development-only
+exception, not production approval or a durable-storage implementation.
+
+| Runtime evidence | Verified value |
+| --- | --- |
+| Container App | `<container-app>`, existing resource group/subscription above |
+| Latest-ready revision | `<container-app>--r-a70e5be-tag` |
+| Revision created (UTC) | `2026-10-21T14:18:26Z` |
+| Revision health | Active, Healthy, Provisioned; one running/ready replica, zero restarts |
+| Deployed image | `<registry>.azurecr.io/copilot-studio-a2a:sha-a70e5befa2032837e71c54fbc10bcc2711f5f2d0-20261021133907` |
+| Tag verification | Read back before and after deployment; matches the updated release's OCI index `sha256:32aa4b4d39e37ffd3763e052a0168b2538bbae2af2a855b45e777da81c5d59d8` |
+| Ingress / probes | Port 8080; HTTP startup/liveness `/health/live`, readiness `/health/ready` |
+| Scale / resources | Min/max 1/1; 1 vCPU / 2 GiB per replica; idle costs accepted |
+| Registry pull identity | Existing attached `<registry-pull-identity>`, already granted AcrPull; operator-approved selection change only |
+| OBO credential | Existing `obo-client-secret` reference preserved during deployment; later approved value correction is recorded below |
+| Networking | Existing internal environment, public network access Disabled; no policy, DNS, firewall or role-grant changes |
+
+Endpoint:
+[https://<container-app>.<environment-suffix>.swedencentral.azurecontainerapps.io/a2a/copilot-studio](https://<container-app>.<environment-suffix>.swedencentral.azurecontainerapps.io/a2a/copilot-studio).
+It requires the approved private-network path and a delegated user token.
+
+Live HTTPS checks from the workstation passed: liveness and readiness returned
+HTTP 200 with their expected payloads; agent-card discovery returned HTTP 200
+with the correct hosted A2A 1.0 JSONRPC URL, skills and Agent.Invoke/security
+metadata; anonymous invocation was rejected with HTTP 401.
+
+Both index-digest and direct AMD64-digest revisions encountered worker-node
+ImagePullBackOff. Changing the selected identity alone did not resolve the
+direct-digest pull. The same verified release then started using its unique
+versioned tag. This tag-based development recovery is not a proven diagnosis
+of the platform's digest-reference failure or a claim that the original
+environment identity was invalid. Do not overwrite this release tag or treat
+it as an immutable digest. No image rebuild or additional ACR push was needed.
+
+No authenticated Copilot prompt was replayed during the original deployment
+verification. At that point, the earlier confirmed Copilot Studio IP-firewall
+rejection had not been retested from Azure, and interactive connection
+requirements could remain. Health/discovery and HTTP 401 enforcement alone do
+not certify upstream invocation. The separately approved credential repair and
+fresh deployed-agent test are recorded below.
+
+**Production gate remains; no new database was approved.** This application
 still requires one process and a private persistent **local** SQLite filesystem.
 Azure Container Apps ephemeral storage loses mappings and duplicate-message
 receipts when a replica is replaced. An Azure Files/network-share mount is not
@@ -127,15 +172,117 @@ a supported workaround. `minReplicas=1`, single-revision mode and a Docker volum
 declaration do not solve durable storage or guarantee non-overlapping rollouts.
 Do not deploy this version to Container Apps as a production service. First
 approve and implement an external transactional state store, with migration and
-failure/restart tests. No Container Apps deployment template is included.
+failure/restart tests. The development-only update is not a production
+deployment template.
 
 | Stage | Delivered here | Operator work remaining |
 | --- | --- | --- |
 | Package | Multi-stage .NET 10 image, non-root UID `1654`, port `8080`, readiness healthcheck | Review metadata and current image servicing/security findings |
 | Verify | Network-isolated image checks; existing code tests | Run the commands below or CI |
 | Publish | Manual GitHub OIDC workflow and local commands | Supply an approved ACR and authorized identity/network path |
-| Run | Runtime settings example and supported local-volume guidance | Choose a supported host, or replace SQLite before Container Apps |
-| Live acceptance | Public discovery and authenticated invocation contract | Verify real delegated OBO and agent-specific SSO with operator approval |
+| Run | Verified existing development Container App under explicit ephemeral-state acceptance; supported local-volume guidance | Replace SQLite before production Container Apps hosting |
+| Live acceptance | Public discovery and one approved deployed delegated request, recorded below | Validate the native connector, useful answers, agent-specific SSO, two-turn behavior and denied access |
+
+### Runtime OBO credential repair: 2026-10-21 17:31 UTC
+
+The deployed bridge logged MSAL `invalid_client` at `17:20:52 UTC`, correlation
+`<correlation-id>`. The incoming request had reached the
+bridge's OBO exchange. The secret reference was present and the four currently
+registered SPN credentials were unexpired, but this did not validate the deployed
+value. The old Azure secret value was not retrieved; its exact defect and
+underlying AADSTS code were not established.
+
+A token-only delegated OBO exchange with the existing local SPN credential and
+expected organizational account succeeded with `CopilotStudio.Copilots.Invoke`. The operator
+then explicitly approved replacing the existing `obo-client-secret` value with
+that already-existing credential, restarting the development replica with
+possible ephemeral-state loss, and sending one fresh capabilities question.
+
+| Repair evidence | Observed |
+| --- | --- |
+| Existing runtime secret updated | ARM HTTP 202 at `17:28:47 UTC`; subsequently provisioned successfully |
+| Runtime binding | `CopilotStudio__AzureAd__ClientSecret` still references `obo-client-secret` |
+| Restart | Existing `<container-app>--r-a70e5be-tag` revision; no new image or revision |
+| New replica | `<container-app>--r-a70e5be-tag-6954cffd88-ss98t`, running/ready, zero restarts |
+| Post-restart health | Liveness/readiness HTTP 200 at `17:30:09 UTC` |
+| One approved fresh request | Completed at `17:30:59 UTC` in `3.081` seconds with a valid A2A agent message and conversation/message identity |
+| Answer-quality limitation | 61 characters, without Jira/Confluence mentions; no useful capabilities explanation is certified |
+| Post-test state | Healthy active revision, one replica, 100% traffic; no matching invocation-failure diagnostics in the examined restarted console stream |
+
+This verifies the repaired deployed delegated authentication/transport path for
+the tested organizational account, not the native Copilot Studio connector itself or Jira/
+Confluence business operations. The earlier firewall rejection did not block
+this deployed request; no firewall or Power Platform network binding was changed
+or certified. Native-caller revalidation and broader live acceptance remain.
+
+No automatic retry, previous-task replay or interactive-card submission occurred.
+Prompt/response content, tokens and secret values were not logged or saved.
+The existing credential was transferred in memory through the authorized ARM
+request, not command-line arguments. No Entra credential, grant, role, image,
+registry identity, scale or networking change was made. The development-only
+ephemeral SQLite and production restrictions above still apply.
+
+### New ACR version tag and revision: 2026-10-21 17:58 UTC
+
+The operator explicitly requested ACR publication and deployment, confirmed the
+same development subscription/Sweden Central target, accepted possible ephemeral
+state loss and approved one fresh delegated capabilities request after rollout.
+Fresh azure-validate checks completed before azure-deploy execution.
+
+All application build inputs, including `appsettings.json`, still matched the
+tested source commit `a70e5befa2032837e71c54fbc10bcc2711f5f2d0`. A fresh source
+build had zero warnings/errors, the actual-image offline smoke checks passed,
+and the image's settings exactly matched the current file without an embedded
+credential. The existing immutable application artifact was therefore published
+under a new unique tag, not rebuilt or modified to contain the runtime secret.
+
+| Release evidence | Verified value |
+| --- | --- |
+| New ACR image | `<registry>.azurecr.io/copilot-studio-a2a:sha-a70e5befa2032837e71c54fbc10bcc2711f5f2d0-20261021174026` |
+| OCI index | `sha256:32aa4b4d39e37ffd3763e052a0168b2538bbae2af2a855b45e777da81c5d59d8` |
+| Runnable platform | Existing validated Linux AMD64 manifest; unchanged digest |
+| Publication verified | `17:53:08 UTC`; no existing tag overwritten |
+| New revision | `<container-app>--r-a70e5be-174026`, latest/latest-ready and provisioned successfully at `17:55:50 UTC` |
+| Traffic / replica | Sole active Healthy revision, 100% traffic; one running/ready replica, zero restarts |
+| HTTPS verification | Exact live/ready payloads and A2A 1.0 discovery HTTP 200; anonymous POST HTTP 401 |
+| Fresh delegated request | Valid A2A agent message and conversation/message identity at `17:57:42 UTC`, elapsed `1.313` seconds |
+| Credential / infrastructure | Existing repaired `obo-client-secret` retained; same registry identity/AcrPull, private network, resources, scale and probes |
+
+The actual runtime delta was only the live template's image reference and revision
+suffix. The repaired OBO secret was neither retrieved nor rewritten during this
+rollout. No new resource, credential, grant, public exposure or network change
+occurred. Temporary isolated publishing credentials were removed.
+
+The single approved test returned 61 characters without Jira/Confluence mentions;
+no generic-fallback or sign-in wording was detected by the diagnostic checks.
+This verifies the new revision's delegated authentication/transport path, not
+the quality of its capabilities explanation, Jira/Confluence actions or the
+native Copilot Studio caller. No retry, task replay or interactive-card submission
+was performed, and no prompt/response content was persisted.
+
+The prior image/revision remains available as rollback metadata. The current
+secret-free patch records this new tag/suffix, but applies no registry-identity or
+secret-value changes. This remains a development-only deployment subject to the
+ephemeral SQLite and production storage restrictions above.
+
+**Functional-access correction, 2026-10-21 18:20 UTC:** a subsequent direct
+capabilities question returned a bot-access denial for the tested OP admin
+account, despite a valid A2A text result. The earlier 61-character replies were
+not content-validated and prove transport completion only, not authorized agent
+use. The deployment and repaired OBO credential remain separate from published
+agent/user access. Confirm the intended actual organizational user and its agent sharing/
+access before certifying functionality; no grant or configuration was changed
+in response to this finding. A separate local startup attempt returned HTTP 403;
+that request's specific rejection reason remains unconfirmed.
+
+**Intended-user retest, 18:25 UTC:** the operator selected
+`<operator-upn>`. With the same SPN and deployment, one fresh capabilities
+request reached an interactive-card requirement rather than the admin account's
+bot-access denial. The bridge returned A2A `-32006` and did not submit a card
+action. The actual user must inspect/complete that interaction in a supported
+client before retesting; the exact card/connection is not identified by the
+sanitized error. No capabilities answer, permission change or new deployment
+was completed by this test.
 
 ## 1. Files and configuration
 
@@ -156,6 +303,9 @@ probe and SQLite native library have a conventional glibc environment. Base tags
 are serviced, not immutable; publication uses `--pull`. Review/scan each release
 using approved tooling, rebuild for servicing updates, and deploy the resulting
 application image **by digest**. No private source is sent to an online scanner.
+The development-only recovery above used a digest-verified unique tag after
+worker-node digest pulls failed; it does not waive the production storage or
+digest-pinning gates.
 
 The image contains the reviewed non-secret configuration file. All target IDs,
 public URLs and credentials can be supplied at runtime. `appsettings.Development.json`
